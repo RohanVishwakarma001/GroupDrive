@@ -1,0 +1,17 @@
+// Creates the first owner account and sends (or prints) its setup link.
+import { closeDatabase, connectDatabase } from '../src/db.ts'
+import { config } from '../src/config.ts'
+import { User } from '../src/models.ts'
+import { sendSetupLink } from '../src/services/auth.ts'
+
+const [email, name] = process.argv.slice(2)
+if (!email || !name) throw new Error('Usage: npm run create-owner --prefix server -- you@example.com "Your Name"')
+await connectDatabase()
+try {
+  if (await User.exists({ role: 'owner' })) throw new Error('An owner already exists.')
+  const user = await User.create({ role: 'owner', status: 'invited', email, name })
+  const link = await sendSetupLink(user, 'invite')
+  console.log(config.EMAIL_PROVIDER === 'console' ? `Open this link to finish: ${link}` : `A setup link was sent to ${email}.`)
+} finally {
+  await closeDatabase()
+}

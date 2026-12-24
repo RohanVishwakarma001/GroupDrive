@@ -1,0 +1,86 @@
+import cookieParser from 'cookie-parser'
+import express, { Router } from 'express'
+import helmet from 'helmet'
+import mongoose from 'mongoose'
+import { z } from 'zod'
+import { config, isProduction } from './config.ts'
+import { conflict, notFound } from './lib/errors.ts'
+import { errorHandler, identify, notFoundHandler, requestId, requireRole, sameSiteOnly } from './lib/http.ts'
+import { drainJobs } from './lib/jobs.ts'
+import { logger } from './lib/logger.ts'
+import { Payment } from './models.ts'
+import { payments, signedTestWebhook } from './providers/payments.ts'
+import { limit } from './services/auth.ts'
+import { receiveWebhook } from './services/payments.ts'
+import { accountRouter } from './routes/account.ts'
+import { adminRouter } from './routes/admin.ts'
+import { authRouter } from './routes/auth.ts'
+import { dealerRouter } from './routes/dealer.ts'
+import { publicRouter } from './routes/public.ts'
+
+export const app = express()
+app.disable('x-powered-by')
+if (isProduction) app.set('trust proxy', 1)
+app.use(requestId, helmet())
+app.use((req, res, next) => {
+  if (req.headers.origin === config.WEB_ORIGIN) {
+    res.set({ 'access-control-allow-origin': config.WEB_ORIGIN, 'access-control-allow-credentials': 'true', vary: 'Origin' })
+    if (req.method === 'OPTIONS') return void res.set({ 'access-control-allow-headers': 'content-type,x-groupdrive', 'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE' }).sendStatus(204)
+  }
+  next()
+})
+
+app.get('/api/health', (_req, res) => {
+  const ready = mongoose.connection.readyState === 1
+  res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'starting' })
+})
+
+const api = Router()
+
+// The gateway signs the exact bytes, so this must run before any JSON parsing.
+api.post('/webhooks/payments', express.raw({ type: () => true, limit: '200kb' }), async (req, res) => {
+  const event = Buffer.isBuffer(req.body) ? payments.readWebhook(req.body, req.headers) : null
+  if (!event) return void res.status(401).json({ error: { code: 'bad_signature', message: 'Signature check failed.' } })
+  await receiveWebhook(event)
+  res.json({ ok: true })
+  void drainJobs().catch((error) => logger.error({ err: error }, 'Could not process jobs'))
+})
+
+api.use((_req, res, next) => {
+  res.setHeader('cache-control', 'no-store')
+  next()
+})
+api.use(cookieParser(), sameSiteOnly)
+api.use(async (req, _res, next) => {
+  if (req.method !== 'GET') await limit(`write:${req.ip}`, 300, 60)
+  next()
+})
+api.use(identify)
+// File uploads read their own raw body.
+const json = express.json({ limit: '200kb' })
+api.use((req, res, next) => (req.path === '/files' ? next() : json(req, res, next)))
+
+if (config.PAYMENT_PROVIDER === 'test' && !isProduction) {
+  /** The local test payment page. It sends a signed message through the real webhook route. */
+  api.post('/test-payments/:orderId', requireRole('buyer'), async (req, res) => {
+    const { success } = z.object({ success: z.boolean() }).parse(req.body)
+    const payment = await Payment.findOne({ orderId: String(req.params.orderId), buyer: req.user!._id })
+    if (!payment) throw notFound('Payment')
+    if (payment.state !== 'created') throw conflict('This test payment is already finished.')
+    const message = signedTestWebhook(payment.orderId, payment.amountPaise, success)
+    const event = payments.readWebhook(message.body, message.headers)
+    if (!event) throw new Error('Test webhook could not be read')
+    await receiveWebhook(event)
+    await drainJobs()
+    res.json({ paymentId: payment.id })
+  })
+}
+
+api.use('/auth', authRouter)
+api.use('/dealer', dealerRouter)
+api.use('/admin', adminRouter)
+api.use(publicRouter)
+api.use(accountRouter)
+app.use('/api/v1', api)
+app.use(notFoundHandler)
+app.use(errorHandler)
