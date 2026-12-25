@@ -1,8 +1,18 @@
 @import 'tailwindcss';
 @import '@fontsource-variable/anek-latin';
 
+/* Arial, resized to match our font, so the page does not jump when the real font arrives. */
+@font-face {
+  font-family: 'Anek Fallback';
+  src: local('Arial'), local('Liberation Sans'), local('Helvetica Neue');
+  size-adjust: 92.2%;
+  ascent-override: 97.6%;
+  descent-override: 21.7%;
+  line-gap-override: 0%;
+}
+
 @theme {
-  --font-sans: 'Anek Latin Variable', 'Anek Devanagari', sans-serif;
+  --font-sans: 'Anek Latin Variable', 'Anek Devanagari', 'Anek Fallback', sans-serif;
   --color-ink: #14213d;
   --color-ink-soft: #46536f;
   --color-ink-deep: #0d1730;

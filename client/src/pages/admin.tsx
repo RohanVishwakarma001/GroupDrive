@@ -65,9 +65,11 @@ interface Page<T> {
 /** The same, one page at a time. */
 function usePaged<T>(path: string, params = '') {
   const [page, setPage] = useState(1)
-  const query = useAdmin<Page<T>>(`${path}?page=${page}${params}`)
+  const address = `${path}?page=${page}${params}`
+  const query = useAdmin<Page<T>>(address)
   return {
     query,
+    key: ['admin', address],
     reset: () => setPage(1),
     pager: <Pager page={page} total={query.data?.total ?? 0} onPage={setPage} />,
   }
@@ -861,7 +863,7 @@ interface DealerRow {
 }
 /** Dealers and their approval. */
 function Dealers() {
-  const query = useAdmin<{ dealers: DealerRow[] }>('/dealers')
+  const { query, pager } = usePaged<DealerRow>('/dealers')
   const [adding, setAdding] = useState(false)
   return (
     <>
@@ -870,9 +872,9 @@ function Dealers() {
       </Head>
       <Loaded query={query}>
         {(d) =>
-          d.dealers.length ? (
+          d.rows.length ? (
             <div className="divide-y divide-line border-y border-line">
-              {d.dealers.map((x) => (
+              {d.rows.map((x) => (
                 <DealerItem key={x.id} d={x} />
               ))}
             </div>
@@ -881,6 +883,7 @@ function Dealers() {
           )
         }
       </Loaded>
+      {pager}
       <Dialog open={adding} title={t('Invite a dealer')} onClose={() => setAdding(false)}>
         <InviteDealer />
       </Dialog>
@@ -1561,9 +1564,9 @@ function VariantForm({
 }
 /** Proposes minimum discounts to a dealer. */
 function AgreementForm({ car, onDone }: { car: CatCar; onDone: () => void }) {
-  const dealers = useAdmin<{ dealers: DealerRow[] }>('/dealers').data?.dealers.filter((d) =>
-    d.brands.some((b) => b.id === car.brandId),
-  )
+  const dealers = useAdmin<{
+    dealers: { id: string; legalName: string; brandIds: string[] }[]
+  }>('/dealer-names').data?.dealers.filter((d) => d.brandIds.includes(car.brandId))
   const sizes = useRules().data?.tierSizes ?? []
   const variants = car.variants.filter((v) => v.active)
   const [dealerId, setDealer] = useState('')
@@ -1727,7 +1730,7 @@ function Buyers() {
 }
 /** Hides or shows reviews. */
 function Reviews() {
-  const { query, pager } = usePaged<{
+  const { query, key, pager } = usePaged<{
     id: string
     buyer: string
     dealer: string
@@ -1736,8 +1739,15 @@ function Reviews() {
     hidden: boolean
     at: string
   }>('/reviews')
-  const act = useAction((id: string, hidden: boolean) =>
-    api(`/admin/reviews/${id}/hidden`, 'POST', { hidden }),
+  const act = useAction(
+    (id: string, hidden: boolean) => api(`/admin/reviews/${id}/hidden`, 'POST', { hidden }),
+    {
+      key,
+      update: (d: Page<{ id: string }>, id, hidden) => ({
+        ...d,
+        rows: d.rows.map((r) => (r.id === id ? { ...r, hidden } : r)),
+      }),
+    },
   )
   return (
     <>
@@ -1813,6 +1823,16 @@ function AuditLog() {
 
 // ---------- System ----------
 interface SystemData {
+  cache: 'off' | 'working' | 'down'
+  /** Outside services, and whether we have stopped calling them for now. */
+  breakers: Record<string, 'working' | 'resting'>
+  speed: {
+    requests: number
+    p95Ms: number
+    errors: number
+    targetMs: number
+    routes: { id: string; route: string; requests: number; p95Ms: number; errors: number }[]
+  }
   rules: DealRules
   owner: boolean
   services: Record<string, string>
@@ -1832,7 +1852,7 @@ function System() {
             <section className="max-w-xl">
               <h2 className="mb-2 text-xl">{t('Connected services')}</h2>
               <Facts
-                items={Object.entries(d.services).map(([k, v]) => [
+                items={Object.entries({ ...d.services, cache: d.cache }).map(([k, v]) => [
                   sentence(k),
                   ['test', 'console', 'local'].includes(v) ? (
                     <Tag key={k} tone="warn">
@@ -1842,6 +1862,38 @@ function System() {
                     v
                   ),
                 ])}
+              />
+              {Object.entries(d.breakers)
+                .filter(([, state]) => state === 'resting')
+                .map(([name]) => (
+                  <Notice key={name} tone="bad" className="mt-3">
+                    {t('The {name} service is not responding. We try it again every 30 seconds.', {
+                      name,
+                    })}
+                  </Notice>
+                ))}
+            </section>
+            <section>
+              <h2 className="mb-2 text-xl">{t('Speed in the last 24 hours')}</h2>
+              <p className="mb-4 max-w-prose text-ink-soft">
+                {d.speed.requests
+                  ? t('95% of {n} requests finished within {ms} ms. The target is {target} ms.', {
+                      n: d.speed.requests,
+                      ms: d.speed.p95Ms,
+                      target: d.speed.targetMs,
+                    })
+                  : t('Figures appear about a minute after the first requests.')}
+              </p>
+              <Table
+                caption={t('Slowest requests')}
+                empty={t('No requests yet')}
+                rows={d.speed.routes}
+                columns={[
+                  { head: t('Request'), cell: (r) => r.route.replace('/api/v1', '') },
+                  { head: t('Count'), cell: (r) => r.requests, right: true },
+                  { head: t('95% within'), cell: (r) => `${r.p95Ms} ms`, right: true },
+                  { head: t('Errors'), cell: (r) => r.errors, right: true },
+                ]}
               />
             </section>
             <section>

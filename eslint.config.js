@@ -43,7 +43,10 @@ export default defineConfig([
   },
 
   // API, scripts and config files: Node.js globals. The API logs through src/lib/logger.ts.
-  { files: ['server/**/*.ts', '*.js'], languageOptions: { globals: globals.node } },
+  {
+    files: ['server/**/*.ts', 'scripts/*.mjs', '*.js'],
+    languageOptions: { globals: globals.node },
+  },
   {
     files: ['server/src/**/*.ts'],
     rules: {

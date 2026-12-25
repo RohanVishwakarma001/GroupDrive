@@ -11,6 +11,8 @@ const schema = z.object({
   API_ORIGIN: z.string().default('http://localhost:5000'),
   COOKIE_DOMAIN: optional,
   MONGODB_URI: optional,
+  // Optional. Needed for live updates when running more than one server.
+  REDIS_URL: optional,
   JWT_SECRET: z.string().min(32).default('development-only-secret-change-me-please'),
   // 32 bytes, hex encoded. Encrypts authenticator secrets.
   ENCRYPTION_KEY: z
@@ -34,6 +36,8 @@ const schema = z.object({
   S3_BUCKET: optional,
   S3_REGION: z.string().default('ap-south-1'),
   LOG_LEVEL: z.string().default('info'),
+  // Set by Render, so a deployment can check which version is running.
+  RENDER_GIT_COMMIT: optional,
 })
 
 export type Config = z.infer<typeof schema>

@@ -130,16 +130,23 @@ const shapes: Record<CarInfo['body'], { body: string; glass: string }> = {
 export function CarPicture({
   car,
   className = '',
+  eager = false,
 }: {
   car: Pick<CarInfo, 'body' | 'image' | 'name'>
   className?: string
+  /** For the main photo of a page. Other photos load only when they are nearly on screen. */
+  eager?: boolean
 }) {
   if (car.image)
     return (
       <img
         src={(import.meta.env.VITE_API_URL ?? '') + car.image}
         alt={car.name}
-        loading="lazy"
+        width={1280}
+        height={720}
+        loading={eager ? 'eager' : 'lazy'}
+        fetchPriority={eager ? 'high' : 'auto'}
+        decoding="async"
         className={`object-cover ${className}`}
       />
     )

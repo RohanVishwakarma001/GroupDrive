@@ -1,13 +1,13 @@
 // Home page, car list and car page.
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
-import { useDeferredValue, useState } from 'react'
+import { useState } from 'react'
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router'
 import type { VariantMinimum } from '../../../shared/rules.ts'
 import { discountAt } from '../../../shared/rules.ts'
 import { CarPicture, Convoy } from '../convoy.tsx'
 import { api } from '../lib/api.ts'
 import { date, groupStates, rupees, sentence } from '../lib/format.ts'
-import { useRules, useTitle } from '../lib/hooks.ts'
+import { useDebounced, useRules, useTitle } from '../lib/hooks.ts'
 import { t } from '../lib/i18n.ts'
 import { useGroupRoom } from '../lib/live.tsx'
 import { useAction, useUser } from '../lib/session.tsx'
@@ -15,12 +15,15 @@ import type { CarInfo, CarListItem, GroupInfo, VariantInfo } from '../lib/types.
 import {
   Button,
   ButtonLink,
+  CarsSkeleton,
   Countdown,
+  DetailSkeleton,
   Empty,
   Input,
   Loaded,
   Loading,
   Notice,
+  Pager,
   Problem,
   Select,
   Tag,
@@ -29,7 +32,7 @@ import {
 /** Loads cars, keeping the old list visible while a new search runs. */
 const carsQuery = (query = '') => ({
   queryKey: ['cars', query],
-  queryFn: () => api<{ cars: CarListItem[] }>(`/cars${query}`),
+  queryFn: () => api<{ total: number; cars: CarListItem[] }>(`/cars${query}`),
   refetchInterval: 30_000,
   placeholderData: keepPreviousData,
 })
@@ -72,7 +75,7 @@ export function HomePage() {
           </div>
           <div className="mt-12">
             {cars.isPending || rules.isPending ? (
-              <div className="h-56 rounded-box bg-white/5" />
+              <div className="h-[18.3rem] rounded-box bg-white/5" />
             ) : ready && rules.data ? (
               <>
                 <div className="mb-4 flex flex-wrap items-baseline justify-between gap-x-6 gap-y-1">
@@ -129,7 +132,10 @@ export function HomePage() {
                 </p>
               </>
             ) : (
-              <Loading lines={3} />
+              // As tall as the text it stands in for, on phones and on wider screens
+              <div className="h-[19.25rem] md:h-[12.4rem]">
+                <Loading lines={4} />
+              </div>
             )}
           </div>
         </div>
@@ -137,7 +143,7 @@ export function HomePage() {
 
       <section className="page mt-16">
         <h2 className="mb-5">{t('Cars in the pilot')}</h2>
-        <Loaded query={cars}>
+        <Loaded query={cars} skeleton={<CarsSkeleton />}>
           {(d) =>
             d.cars.length ? (
               <CarGrid cars={d.cars.slice(0, 4)} />
@@ -202,21 +208,24 @@ export function CarsPage() {
   useTitle(t('Cars'))
   const [params, setParams] = useSearchParams()
   const [search, setSearch] = useState(params.get('search') ?? '')
-  const deferred = useDeferredValue(search)
-  const query = new URLSearchParams(params)
-  if (deferred.trim()) query.set('search', deferred.trim())
-  else query.delete('search')
-  const cars = useQuery(carsQuery(query.size ? `?${query}` : ''))
+  const cars = useQuery(carsQuery(params.size ? `?${params}` : ''))
   const brands = useQuery({
     queryKey: ['brands'],
     queryFn: () => api<{ brands: { id: string; name: string }[] }>('/brands'),
   })
-  const set = (key: string, value: string) => {
-    const next = new URLSearchParams(params)
-    if (value) next.set(key, value)
-    else next.delete(key)
-    setParams(next, { replace: true })
-  }
+  const set = (key: string, value: string) =>
+    setParams(
+      (current) => {
+        const next = new URLSearchParams(current)
+        if (value) next.set(key, value)
+        else next.delete(key)
+        if (key !== 'page') next.delete('page') // A new search starts at its first page
+        return next
+      },
+      { replace: true },
+    )
+  // Search after a short pause, not on every letter
+  const searchSoon = useDebounced((value: string) => set('search', value.trim()))
   const filter = (key: string) => ({
     value: params.get(key) ?? '',
     onChange: (e: { target: { value: string } }) => set(key, e.target.value),
@@ -229,7 +238,10 @@ export function CarsPage() {
           label={t('Search')}
           type="search"
           value={search}
-          onChange={(e) => setSearch(e.target.value)}
+          onChange={(e) => {
+            setSearch(e.target.value)
+            searchSoon(e.target.value)
+          }}
           maxLength={60}
           placeholder={t('Brand or model')}
         />
@@ -266,10 +278,21 @@ export function CarsPage() {
         </Select>
       </div>
       <div className="mt-10">
-        <Loaded query={cars}>
+        <Loaded query={cars} skeleton={<CarsSkeleton />}>
           {(d) =>
             d.cars.length ? (
-              <CarGrid cars={d.cars} />
+              <>
+                <CarGrid cars={d.cars} />
+                <Pager
+                  size={24}
+                  page={Number(params.get('page')) || 1}
+                  total={d.total}
+                  onPage={(page) => {
+                    set('page', page > 1 ? String(page) : '')
+                    window.scrollTo(0, 0)
+                  }}
+                />
+              </>
             ) : (
               <Empty title={t('No cars match')}>
                 <p>{t('Try removing a filter.')}</p>
@@ -279,6 +302,7 @@ export function CarsPage() {
                   className="mt-3"
                   onClick={() => {
                     setSearch('')
+                    searchSoon('') // Also cancels a search that is about to start
                     setParams({})
                   }}
                 >
@@ -437,7 +461,9 @@ export function CarPage() {
   useTitle(query.data ? `${query.data.car.brand.name} ${query.data.car.name}` : t('Car'))
   return (
     <div className="page py-10">
-      <Loaded query={query}>{(d) => <CarBody {...d} />}</Loaded>
+      <Loaded query={query} skeleton={<DetailSkeleton />}>
+        {(d) => <CarBody {...d} />}
+      </Loaded>
     </div>
   )
 }
@@ -450,7 +476,10 @@ function CarBody({ car, variants, group, groupReady, minimums, interested, revie
   const start = useAction((variantId: string, colour: string) =>
     api<{ id: string }>('/groups', 'POST', { carId: car.id, variantId, colour }),
   )
-  const interest = useAction(() => api(`/cars/${car.id}/interest`, 'POST'))
+  const interest = useAction(() => api(`/cars/${car.id}/interest`, 'POST'), {
+    key: ['cars', 'one', car.slug],
+    update: (d: CarDetail) => ({ ...d, interested: true }),
+  })
   const staff = user && user.role !== 'buyer'
   const sizes = (group?.rules ?? rules)?.tierSizes ?? []
   return (
@@ -458,7 +487,7 @@ function CarBody({ car, variants, group, groupReady, minimums, interested, revie
       <div className="grid grid-cols-[minmax(0,1fr)] gap-8 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] lg:gap-14">
         <div>
           <div className="rounded-box bg-wash px-6 pt-6">
-            <CarPicture car={car} className="mx-auto aspect-[16/9] w-full max-w-lg" />
+            <CarPicture eager car={car} className="mx-auto aspect-[16/9] w-full max-w-lg" />
           </div>
           {!car.image && (
             <p className="mt-2 text-sm text-ink-soft">

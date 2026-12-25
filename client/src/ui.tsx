@@ -339,6 +339,44 @@ export function Loading({ lines = 4 }: { lines?: number }) {
     </div>
   )
 }
+const block = 'rounded-md bg-wash motion-safe:animate-pulse'
+/** The outline of a car list, shown while it loads. Matches the size of the real list. */
+export function CarsSkeleton({ count = 4 }: { count?: number }) {
+  return (
+    <div role="status" className="grid gap-x-8 gap-y-10 sm:grid-cols-2">
+      <span className="sr-only">{t('Loading…')}</span>
+      {Array.from({ length: count }, (_, i) => (
+        <div key={i}>
+          <div className="rounded-box bg-wash px-6 pt-5 motion-safe:animate-pulse">
+            <div className="mx-auto aspect-[16/9] w-full max-w-sm" />
+          </div>
+          <div className={`mt-3 h-6 w-1/2 ${block}`} />
+          <div className={`mt-2 h-6 w-2/5 ${block}`} />
+          <div className={`mt-2 h-6 w-4/5 ${block}`} />
+        </div>
+      ))}
+    </div>
+  )
+}
+/** The outline of a page with a main column and a side column, such as one car or group. */
+export function DetailSkeleton() {
+  return (
+    <div
+      role="status"
+      className="grid gap-8 lg:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)] lg:gap-14"
+    >
+      <span className="sr-only">{t('Loading…')}</span>
+      <div className={`h-72 rounded-box! ${block}`} />
+      <div>
+        <div className={`h-10 w-3/4 ${block}`} />
+        <div className={`mt-4 h-6 ${block}`} />
+        <div className={`mt-2 h-6 w-5/6 ${block}`} />
+        <div className={`mt-8 h-12 ${block}`} />
+        <div className={`mt-4 h-12 ${block}`} />
+      </div>
+    </div>
+  )
+}
 /** Shown when there is nothing to list. */
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return (
@@ -351,9 +389,12 @@ export function Empty({ title, children }: { title: string; children?: ReactNode
 /** Shows loading, error with retry, or the content. */
 export function Loaded<T>({
   query,
+  skeleton = <Loading />,
   children,
 }: {
   query: { data?: T; error: Error | null; isPending: boolean; refetch: () => unknown }
+  /** An outline shaped like the content, so nothing jumps when it arrives. */
+  skeleton?: ReactNode
   children: (data: T) => ReactNode
 }) {
   if (query.data !== undefined) return <>{children(query.data)}</>
@@ -366,7 +407,7 @@ export function Loaded<T>({
         </Button>
       </Notice>
     )
-  return <Loading />
+  return skeleton
 }
 
 /** Time left, updated every second. The server decides when time is really up. */

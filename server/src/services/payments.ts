@@ -359,8 +359,12 @@ export async function reconcile(): Promise<{ checked: number; problems: number }
     state: { $nin: ['created', 'failed'] },
     updatedAt: { $gt: new Date(Date.now() - 40 * 86_400_000) },
   })
+  const ledger = Map.groupBy(
+    await Ledger.find({ payment: { $in: recent.map((p) => p._id) } }).lean(),
+    (entry) => String(entry.payment),
+  )
   for (const payment of recent) {
-    const entries = await Ledger.find({ payment: payment._id })
+    const entries = ledger.get(payment.id) ?? []
     const held = entries
       .filter((e) => e.account === 'held')
       .reduce((sum, e) => sum + e.amountPaise, 0)

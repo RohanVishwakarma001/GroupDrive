@@ -7,8 +7,9 @@ import {
   type GroupState,
   type VariantMinimum,
 } from '../../../shared/rules.ts'
+import { cached } from '../lib/cache.ts'
 import { notFound } from '../lib/errors.ts'
-import { idParam, objectId, requireRole } from '../lib/http.ts'
+import { idParam, objectId, pageQuery, requireRole } from '../lib/http.ts'
 import {
   Brand,
   Car,
@@ -28,6 +29,7 @@ import {
   confirmOffer,
   createGroup,
   findAgreement,
+  findAgreements,
   joinGroup,
   leaveGroup,
   optOut,
@@ -85,23 +87,60 @@ export function groupView(group: GroupDoc) {
 
 /** The current deal rules, for the help pages. */
 publicRouter.get('/rules', async (_req, res) => {
-  res.json({ rules: await getRules() })
+  res.json({ rules: await cached('rules', 60, getRules) })
 })
 /** Brands for the filter. */
 publicRouter.get('/brands', async (_req, res) => {
-  const used = await Car.distinct('brand', { active: true })
-  res.json({
-    brands: (await Brand.find({ _id: { $in: used } }).sort({ name: 1 })).map((b) => ({
-      id: b.id,
-      name: b.name,
-    })),
+  const brands = await cached('brands', 60, async () => {
+    const used = await Car.distinct('brand', { active: true })
+    const found = await Brand.find({ _id: { $in: used } }).sort({ name: 1 })
+    return found.map((b) => ({ id: b.id as string, name: b.name }))
   })
+  res.json({ brands })
 })
 
-/** Searches cars, with any open group. */
+/** Every car with its variants and any open group. Searches filter this one list, so one cached copy serves them all. */
+async function loadCars() {
+  const [variants, cars] = await Promise.all([
+    Variant.find({ active: true }, 'car name fuel exShowroomPaise')
+      .sort({ exShowroomPaise: 1 })
+      .lean(),
+    Car.find({ active: true }).populate('brand').lean(),
+  ])
+  const ids = cars.map((c) => c._id)
+  const [groups, agreements] = await Promise.all([
+    Group.find({ car: { $in: ids }, state: { $in: LIVE } }),
+    findAgreements(ids, CITY),
+  ])
+  const variantsOf = Map.groupBy(variants, (v) => String(v.car))
+  const groupOf = new Map(groups.map((g) => [String(g.car), g]))
+  return cars.map((car) => {
+    const id = String(car._id)
+    const group = groupOf.get(id)
+    const agreement = group ? undefined : agreements.get(id)
+    const minimums = ((group ?? agreement)?.toObject().minimums ?? []) as VariantMinimum[]
+    return {
+      ...carView(car, car.brand),
+      variants: (variantsOf.get(id) ?? []).map((v) => ({
+        name: v.name,
+        fuel: v.fuel as string,
+        exShowroomPaise: v.exShowroomPaise,
+      })),
+      group: group ? groupView(group) : null,
+      groupReady: Boolean(group || agreement),
+      minimums,
+      bestDiscountPaise: minimums.length
+        ? Math.min(...minimums.map((m) => m.tiers.at(-1)?.discountPaise ?? 0))
+        : null,
+    }
+  })
+}
+
+const CARS_PER_PAGE = 24
+/** Searches cars, one page at a time. Cars with an open group come first. */
 publicRouter.get('/cars', async (req, res) => {
-  const q = z
-    .object({
+  const q = pageQuery
+    .extend({
       search: z.string().trim().max(60).optional(),
       brand: objectId.optional(),
       body: z.enum(['hatchback', 'sedan', 'suv', 'mpv']).optional(),
@@ -109,58 +148,27 @@ publicRouter.get('/cars', async (req, res) => {
       budget: z.coerce.number().positive().max(100_000_000).optional(),
     })
     .parse(req.query)
-  const variants = await Variant.find({
-    active: true,
-    ...(q.fuel ? { fuel: q.fuel } : {}),
-    ...(q.budget ? { exShowroomPaise: { $lte: q.budget * 100 } } : {}),
-  })
-    .sort({ exShowroomPaise: 1 })
-    .lean()
-  const cars = await Car.find({
-    active: true,
-    _id: { $in: variants.map((v) => v.car) },
-    ...(q.brand ? { brand: q.brand } : {}),
-    ...(q.body ? { body: q.body } : {}),
-  })
-    .populate('brand')
-    .lean()
-  const groups = await Group.find({ car: { $in: cars.map((c) => c._id) }, state: { $in: LIVE } })
   const needle = q.search?.toLowerCase()
-  const list: (ReturnType<typeof carView> & {
-    fromPaise: number
-    fuels: string[]
-    group: ReturnType<typeof groupView> | null
-    groupReady: boolean
-    bestDiscountPaise: number | null
-    minimums: VariantMinimum[]
-  })[] = []
-  for (const car of cars) {
-    const brand = car.brand as any
-    const own = variants.filter((v) => String(v.car) === String(car._id))
-    if (
-      needle &&
-      !`${brand.name} ${car.name} ${own.map((v) => v.name).join(' ')}`
-        .toLowerCase()
-        .includes(needle)
+  const found = (await cached('cars', 30, loadCars)).flatMap(({ variants, ...car }) => {
+    const own = variants.filter(
+      (v) => (!q.fuel || v.fuel === q.fuel) && (!q.budget || v.exShowroomPaise <= q.budget * 100),
     )
-      continue
-    const group = groups.find((g) => String(g.car) === String(car._id))
-    const agreement = group ? null : await findAgreement(car._id, CITY)
-    const minimums = (group ?? agreement)?.toObject().minimums as any[] | undefined
-    list.push({
-      ...carView(car, brand),
-      fromPaise: own[0]!.exShowroomPaise,
-      fuels: [...new Set(own.map((v) => v.fuel))],
-      group: group ? groupView(group) : null,
-      groupReady: Boolean(group || agreement),
-      minimums: minimums ?? [],
-      bestDiscountPaise: minimums?.length
-        ? Math.min(...minimums.map((m) => m.tiers.at(-1)?.discountPaise ?? 0))
-        : null,
-    })
-  }
-  const rank = (c: (typeof list)[number]) => (c.group ? 0 : c.groupReady ? 1 : 2)
-  res.json({ cars: list.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name)) })
+    const words = `${car.brand.name} ${car.name} ${own.map((v) => v.name).join(' ')}`
+    if (
+      !own.length ||
+      (q.brand && car.brand.id !== q.brand) ||
+      (q.body && car.body !== q.body) ||
+      (needle && !words.toLowerCase().includes(needle))
+    )
+      return []
+    return [
+      { ...car, fromPaise: own[0]!.exShowroomPaise, fuels: [...new Set(own.map((v) => v.fuel))] },
+    ]
+  })
+  const rank = (c: (typeof found)[number]) => (c.group ? 0 : c.groupReady ? 1 : 2)
+  found.sort((a, b) => rank(a) - rank(b) || a.name.localeCompare(b.name))
+  const start = (q.page - 1) * CARS_PER_PAGE
+  res.json({ total: found.length, cars: found.slice(start, start + CARS_PER_PAGE) })
 })
 
 /** One car with its variants, group and reviews. */

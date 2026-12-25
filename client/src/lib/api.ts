@@ -16,7 +16,12 @@ export class ApiError extends Error {
 }
 
 /** Sends one request. The x-groupdrive header proves it came from our site. */
-async function send(path: string, method: string, body?: unknown): Promise<Response> {
+async function send(
+  path: string,
+  method: string,
+  body?: unknown,
+  idempotencyKey?: string,
+): Promise<Response> {
   const raw = body instanceof Blob
   try {
     return await fetch(`${API_URL}/api/v1${path}`, {
@@ -24,9 +29,12 @@ async function send(path: string, method: string, body?: unknown): Promise<Respo
       credentials: 'include',
       headers: {
         'x-groupdrive': '1',
+        ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
         ...(body && !raw ? { 'content-type': 'application/json' } : {}),
       },
       body: raw ? body : body ? JSON.stringify(body) : undefined,
+      // Slightly longer than the server's own limits, so its explanation arrives first
+      signal: AbortSignal.timeout(raw ? 125_000 : 35_000),
     })
   } catch {
     throw new ApiError(
@@ -36,6 +44,9 @@ async function send(path: string, method: string, body?: unknown): Promise<Respo
     )
   }
 }
+
+/** Keys of changes whose result we never heard, so trying again can't run them twice. */
+const unanswered = new Map<string, string>()
 
 let refreshing: Promise<boolean> | null = null
 /** Several requests may expire together, so they share one refresh. */
@@ -57,10 +68,18 @@ export async function api<T = { ok: true }>(
   method = 'GET',
   body?: unknown,
 ): Promise<T> {
-  let response = await send(path, method, body)
+  const change = `${method} ${path} ${JSON.stringify(body)}`
+  const key =
+    method === 'GET' || body instanceof Blob
+      ? undefined
+      : (unanswered.get(change) ?? crypto.randomUUID())
+  if (key) unanswered.set(change, key)
+  let response = await send(path, method, body, key)
   if (response.status === 401 && !path.startsWith('/auth/') && (await refreshLogin()))
-    response = await send(path, method, body)
+    response = await send(path, method, body, key)
   const data = await response.json().catch(() => null)
+  // Keep the key only while the outcome is unknown: no proper answer, too slow, or still running
+  if (data && !['timeout', 'in_progress'].includes(data.error?.code)) unanswered.delete(change)
   if (!response.ok || !data)
     throw new ApiError(
       response.status,

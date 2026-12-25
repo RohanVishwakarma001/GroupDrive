@@ -1,0 +1,31 @@
+# Deploys main after all checks pass, and rolls back automatically if the new version is unhealthy.
+# Needs the secrets RENDER_API_KEY and RENDER_SERVICE_ID, and the variable API_ORIGIN.
+name: Deploy
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: deploy
+jobs:
+  checks:
+    uses: ./.github/workflows/checks.yml
+  deploy:
+    needs: checks
+    # Skipped until the API address is set, so nothing fails before you have a Render account
+    if: vars.API_ORIGIN != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node scripts/deploy.mjs
+        env:
+          RENDER_API_KEY: ${{ secrets.RENDER_API_KEY }}
+          RENDER_SERVICE_ID: ${{ secrets.RENDER_SERVICE_ID }}
+          API_ORIGIN: ${{ vars.API_ORIGIN }}
+          COMMIT: ${{ github.sha }}

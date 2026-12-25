@@ -1,7 +1,6 @@
 // Dealer quotes and ranking.
 import {
   quoteTotal,
-  rankQuotes,
   tierFor,
   validateQuote,
   type DealRules,
@@ -88,10 +87,3 @@ export const submitQuote = (dealer: DealerDoc, groupId: string, input: QuoteInpu
     })
     return quote
   })
-
-/** A dealer's own rank, shown from the final round on. Never reveals other dealers or prices. */
-export async function rankOf(groupId: unknown, dealer: DealerDoc): Promise<number | null> {
-  const quotes = rankQuotes(await Quote.find({ group: groupId as string }))
-  const index = quotes.findIndex((q) => String(q.dealer) === dealer.id)
-  return index < 0 ? null : index + 1
-}

@@ -59,6 +59,17 @@ npm run build --prefix client
 
 The root `package.json` holds only these two tools. It uses TypeScript 6 because ESLint's TypeScript plugin does not support version 7 yet. The website and API still use TypeScript 7.
 
+## Speed and reliability
+
+All of these are optional locally.
+
+- **Redis:** set `REDIS_URL` to cache the car list and share live updates between servers. If Redis stops, the app keeps working from the database.
+- **Tracing:** set `OTEL_EXPORTER_OTLP_ENDPOINT` to send traces to any OpenTelemetry service. Search text and visitor addresses are hidden.
+- **Response times:** the admin System page shows the time that 95% of requests stay within. Admins get an alert if it passes 500 ms.
+- **Backups:** `npm run backup --prefix server` saves one now. See `plan.md` for restoring.
+
+The tests use a small stand-in for Redis. To test with a real one, set `TEST_REDIS_URL`.
+
 ## Settings
 
 Copy `server/.env.example` to `server/.env` and `client/.env.example` to `client/.env` to change settings. In production the API refuses to start with test services or missing secrets.

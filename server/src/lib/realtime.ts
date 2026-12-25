@@ -1,10 +1,12 @@
 // Live updates over Socket.IO.
 import type { Server as HttpServer } from 'node:http'
+import { createAdapter } from '@socket.io/redis-adapter'
 import { Server, type Socket } from 'socket.io'
 import { config } from '../config.ts'
 import { userFromAccessToken } from '../services/auth.ts'
 import { Dealer } from '../models.ts'
 import { logger } from './logger.ts'
+import { openPubSub } from './redis.ts'
 
 let io: Server | undefined
 
@@ -16,6 +18,8 @@ export function startRealtime(server: HttpServer): Server {
   io = new Server(server, {
     cors: { origin: config.WEB_ORIGIN, credentials: true },
     maxHttpBufferSize: 10_000,
+    // With Redis, an event sent by one server reaches people connected to every other server
+    ...(config.REDIS_URL ? { adapter: createAdapter(...openPubSub()) } : {}),
   })
   io.use((socket, next) => {
     const origin = socket.handshake.headers.origin

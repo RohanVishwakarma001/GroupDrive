@@ -1,5 +1,5 @@
 // Who is logged in, the live connection, and running actions.
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query'
 import { useCallback, useState } from 'react'
 import { io, type Socket } from 'socket.io-client'
 import { api, API_URL, ApiError, refreshLogin } from './api.ts'
@@ -49,6 +49,8 @@ export function useLogin() {
 export const socket: Socket = io(API_URL || undefined, {
   withCredentials: true,
   autoConnect: false,
+  // One steady connection, so it works through a load balancer with any number of servers
+  transports: ['websocket'],
   reconnectionDelayMax: 20_000,
 })
 /** Reconnects so the server sees the new login. */
@@ -56,8 +58,23 @@ export function reconnect() {
   socket.disconnect().connect()
 }
 
-/** Runs an action once at a time, keeps its error for display, and reloads what is on screen afterwards. */
-export function useAction<A extends unknown[], R>(work: (...args: A) => Promise<R>) {
+/** Shows the expected result before the server answers. Only for small changes that are easy to undo. */
+interface Optimistic<A extends unknown[]> {
+  /** Which saved data to change. */
+  key: QueryKey
+  // Each caller knows the shape of its own data
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  update: (data: any, ...args: A) => unknown
+}
+
+/**
+ * Runs an action once at a time, keeps its error for display, and reloads what is on screen
+ * afterwards. With `optimistic`, the screen changes at once and is put back if the action fails.
+ */
+export function useAction<A extends unknown[], R>(
+  work: (...args: A) => Promise<R>,
+  optimistic?: Optimistic<A>,
+) {
   const client = useQueryClient()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<ApiError | null>(null)
@@ -65,11 +82,22 @@ export function useAction<A extends unknown[], R>(work: (...args: A) => Promise<
     if (busy) return undefined
     setBusy(true)
     setError(null)
+    let before: [QueryKey, unknown][] = []
+    if (optimistic) {
+      const queryKey = optimistic.key
+      // A reload already under way would overwrite the change with old data
+      await client.cancelQueries({ queryKey })
+      before = client.getQueriesData({ queryKey })
+      client.setQueriesData({ queryKey }, (data: unknown) =>
+        data ? optimistic.update(data, ...args) : data,
+      )
+    }
     try {
       const result = await work(...args)
       void client.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'me' })
       return result
     } catch (e) {
+      for (const [key, data] of before) client.setQueryData(key, data)
       setError(
         e instanceof ApiError
           ? e

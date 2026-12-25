@@ -1,5 +1,6 @@
 // Background jobs kept in MongoDB, so a restart never loses one.
 import type { ClientSession } from 'mongoose'
+import { ServiceDown } from './breaker.ts'
 import { isDuplicate } from '../db.ts'
 import { Job } from '../models.ts'
 import { emit } from './realtime.ts'
@@ -43,6 +44,25 @@ export async function enqueue(
   }
 }
 
+/** Saves several jobs of one type in one request. Must run inside a transaction. */
+export async function enqueueMany(
+  type: string,
+  jobs: { key: string; data: Record<string, string> }[],
+  session: ClientSession,
+) {
+  if (!jobs.length) return
+  await Job.bulkWrite(
+    jobs.map(({ key, data }) => ({
+      updateOne: {
+        filter: { key },
+        update: { $setOnInsert: { type, key, data, runAt: new Date() } },
+        upsert: true,
+      },
+    })),
+    { session },
+  )
+}
+
 /** Runs one due job. Returns false when nothing is due. */
 async function runNext(): Promise<boolean> {
   const now = new Date()
@@ -61,14 +81,21 @@ async function runNext(): Promise<boolean> {
       { $set: { state: 'done', doneAt: new Date() }, $unset: { lastError: 1 } },
     )
   } catch (error) {
-    if (error instanceof RetryLater) {
+    // A paused service is not the job's fault, so it does not use up an attempt
+    const waitMs =
+      error instanceof RetryLater
+        ? error.delayMs
+        : error instanceof ServiceDown
+          ? error.retryInMs + 1_000
+          : null
+    if (waitMs !== null) {
       await Job.updateOne(
         { _id: job._id },
         {
           $set: {
-            runAt: new Date(Date.now() + error.delayMs),
+            runAt: new Date(Date.now() + waitMs),
             lockedUntil: new Date(0),
-            lastError: error.message,
+            lastError: (error as Error).message,
           },
           $inc: { attempts: -1 },
         },

@@ -1,9 +1,15 @@
 // The dealer area. Every query is limited to the logged-in dealer.
 import { Router } from 'express'
 import { z } from 'zod'
-import { tierFor, type DealRules, type QuoteLine } from '../../../shared/rules.ts'
+import {
+  rankQuotes,
+  tierFor,
+  type DealRules,
+  type GroupState,
+  type QuoteLine,
+} from '../../../shared/rules.ts'
 import { badRequest, conflict, notFound } from '../lib/errors.ts'
-import { idParam, objectId, requireRole, text } from '../lib/http.ts'
+import { idParam, objectId, PAGE_SIZE, pageQuery, requireRole, text } from '../lib/http.ts'
 import { emit } from '../lib/realtime.ts'
 import {
   Agreement,
@@ -22,7 +28,7 @@ import {
   Variant,
   type DealerDoc,
 } from '../models.ts'
-import { rankOf, submitQuote } from '../services/auctions.ts'
+import { submitQuote } from '../services/auctions.ts'
 import { dealerDecision } from '../services/groups.ts'
 import { updateOrder, uploadReceipt } from '../services/orders.ts'
 import { orderView } from './account.ts'
@@ -54,26 +60,39 @@ const carNames = async (ids: unknown[]) => {
   }
 }
 
-/** Only this dealer's own quote and rank. Nothing here reveals other dealers, their prices or how many have bid. */
-async function auctionSummary(dealer: DealerDoc, groupId: unknown) {
-  const group = await Group.findById(groupId as string)
-  if (!group || !VISIBLE.includes(group.state) || !group.baseCount) return null
-  const quote = await Quote.findOne({ group: group._id, dealer: dealer._id })
-  const showRank = quote && group.state !== 'bidding'
-  return {
-    group,
-    quote,
-    summary: {
-      id: group.id,
+/**
+ * Loads auctions together, keeping the order of the IDs. Contains only this dealer's own quote and
+ * rank. Nothing here reveals other dealers, their prices or how many have bid.
+ */
+async function auctionSummaries(dealer: DealerDoc, groupIds: unknown[]) {
+  const [groups, quotes] = await Promise.all([
+    Group.find({
+      _id: { $in: groupIds as string[] },
+      state: { $in: VISIBLE as GroupState[] },
+      baseCount: { $gt: 0 },
+    }),
+    Quote.find({ group: { $in: groupIds as string[] } }),
+  ])
+  const groupOf = new Map(groups.map((g) => [g.id as string, g]))
+  const quotesOf = Map.groupBy(quotes, (q) => String(q.group))
+  return groupIds.flatMap((id) => {
+    const group = groupOf.get(String(id))
+    if (!group) return []
+    const all = quotesOf.get(group.id) ?? []
+    const quote = all.find((q) => String(q.dealer) === dealer.id) ?? null
+    const summary = {
+      id: group.id as string,
       state: group.state,
       phaseEndsAt: group.phaseEndsAt,
       buyers: group.baseCount,
       confirmed: group.state === 'dealer_decision' ? group.paidCount : null,
       myStatus: quote ? quote.status : 'none',
       myTotalPaise: quote?.totalPaise ?? null,
-      rank: showRank ? await rankOf(group._id, dealer) : null,
-    },
-  }
+      // The rank is shown from the final round on
+      rank: quote && group.state !== 'bidding' ? rankQuotes(all).indexOf(quote) + 1 : null,
+    }
+    return [{ group, quote, summary }]
+  })
 }
 
 /** Auctions and work waiting for the dealer. */
@@ -82,11 +101,12 @@ dealerRouter.get('/overview', async (req, res) => {
   const invitations = await Invitation.find({ dealer: dealer._id })
     .sort({ createdAt: -1 })
     .limit(100)
-  const found = (await Promise.all(invitations.map((i) => auctionSummary(dealer, i.group)))).filter(
-    (a) => a !== null,
+  const found = await auctionSummaries(
+    dealer,
+    invitations.map((i) => i.group),
   )
   const name = await carNames(found.map((a) => a.group.car))
-  const orders = await Order.find({ dealer: dealer._id })
+  const orders = await Order.find({ dealer: dealer._id }, 'step payment').lean()
   const won = await Quote.countDocuments({ dealer: dealer._id, status: 'won' })
   const quoted = await Quote.countDocuments({ dealer: dealer._id })
   const paidOut = await Payment.find({ _id: { $in: orders.map((o) => o.payment) }, state: 'split' })
@@ -113,8 +133,8 @@ dealerRouter.get('/auctions/:id', async (req, res) => {
   const dealer = req.dealer!
   const id = idParam(req.params)
   const invitation = await Invitation.findOne({ group: id, dealer: dealer._id })
-  const found = invitation && (await auctionSummary(dealer, id))
-  if (!found) throw notFound('Auction')
+  const [found] = invitation ? await auctionSummaries(dealer, [id]) : []
+  if (!invitation || !found) throw notFound('Auction')
   if (!invitation.viewedAt)
     await Invitation.updateOne({ _id: invitation._id }, { $set: { viewedAt: new Date() } })
   const { group, quote, summary } = found
@@ -284,15 +304,19 @@ dealerRouter.put('/inventory/:id', async (req, res) => {
 // ---------- Orders ----------
 /** Orders this dealer won. */
 dealerRouter.get('/orders', async (req, res) => {
+  const { page } = pageQuery.parse(req.query)
+  const total = await Order.countDocuments({ dealer: req.dealer!._id })
   const orders = await Order.find({ dealer: req.dealer!._id })
     .sort({ createdAt: -1 })
-    .limit(300)
+    .skip((page - 1) * PAGE_SIZE)
+    .limit(PAGE_SIZE)
     .populate('buyer', 'name')
     .populate('variant', 'name')
     .lean()
   const name = await carNames(orders.map((o) => o.car))
   res.json({
-    orders: orders.map((o: any) => ({
+    total,
+    rows: orders.map((o: any) => ({
       id: String(o._id),
       buyer: o.buyer.name,
       carName: name(o.car),

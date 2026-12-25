@@ -1,0 +1,26 @@
+# Runs every check on each pull request, and before each deployment.
+name: Checks
+on:
+  pull_request:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: npm ci && npm ci --prefix server && npm ci --prefix client
+      - run: npm run lint
+      - run: npm run format:check
+      - run: npm run typecheck --prefix server
+      - run: npm run build --prefix client
+      # A real Redis, installed directly because this project does not use Docker
+      - run: sudo apt-get update && sudo apt-get install -y redis-server && redis-server --daemonize yes --port 6399
+      - run: npm test --prefix server
+        env:
+          TEST_REDIS_URL: redis://localhost:6399

@@ -1,6 +1,6 @@
 // Small shared hooks.
 import { useQuery } from '@tanstack/react-query'
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useSearchParams } from 'react-router'
 import type { DealRules } from '../../../shared/rules.ts'
 import { api } from './api.ts'
@@ -10,6 +10,15 @@ export function useTitle(title: string) {
   useEffect(() => {
     document.title = `${title} | GroupDrive`
   }, [title])
+}
+/** Runs a function only after calls to it have stopped for a moment, for example while typing. */
+export function useDebounced<A extends unknown[]>(run: (...args: A) => void, waitMs = 300) {
+  const timer = useRef<number>(undefined)
+  useEffect(() => () => window.clearTimeout(timer.current), [])
+  return (...args: A) => {
+    window.clearTimeout(timer.current)
+    timer.current = window.setTimeout(() => run(...args), waitMs)
+  }
 }
 /** The current deal rules, so help pages always show the real numbers. */
 export const useRules = () =>

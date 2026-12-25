@@ -59,8 +59,8 @@ function Header() {
   const [openedOn, setOpenedOn] = useState<string | null>(null)
   const open = openedOn === location.pathname
   const alerts = useQuery({
-    queryKey: ['notifications'],
-    queryFn: () => api<{ unread: number }>('/notifications'),
+    queryKey: ['notifications', 1], // Shared with the first page of the alerts list
+    queryFn: () => api<{ unread: number }>('/notifications?page=1'),
     enabled: Boolean(user),
     refetchInterval: 60_000,
   })
@@ -138,10 +138,15 @@ export function Layout() {
   const { pathname } = useLocation()
   const main = useRef<HTMLElement>(null)
   const first = useRef(true)
-  // After moving to another page, keyboard and screen-reader users start at its content.
+  // After moving to another page, it fades in, and keyboard and screen-reader users start at its content.
   useEffect(() => {
-    if (first.current) first.current = false
-    else main.current?.focus({ preventScroll: true })
+    if (first.current) {
+      first.current = false
+      return
+    }
+    main.current?.focus({ preventScroll: true })
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches)
+      main.current?.animate([{ opacity: 0 }, { opacity: 1 }], { duration: 180, easing: 'ease-out' })
   }, [pathname])
   return (
     <div className="flex min-h-dvh flex-col">

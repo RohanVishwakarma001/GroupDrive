@@ -1,5 +1,5 @@
 // The dealer area.
-import { useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, Route, Routes, useParams } from 'react-router'
 import {
@@ -36,6 +36,7 @@ import {
   Loaded,
   MoneyInput,
   Notice,
+  Pager,
   Problem,
   Select,
   Table,
@@ -73,6 +74,7 @@ const useDealer = <T,>(path: string) =>
     queryKey: ['dealer', path],
     queryFn: () => api<T>(`/dealer${path}`),
     refetchInterval: 60_000,
+    placeholderData: keepPreviousData,
   })
 /** Quotes are accepted only in these stages. */
 const canBid = (s: GroupState) => s === 'bidding' || s === 'negotiation'
@@ -739,7 +741,8 @@ function Orders() {
     expectedDelivery?: string
     totalPaise: number
   }
-  const query = useDealer<{ orders: Row[] }>('/orders')
+  const [page, setPage] = useState(1)
+  const query = useDealer<{ total: number; rows: Row[] }>(`/orders?page=${page}`)
   return (
     <>
       <Head title={t('Orders')} />
@@ -748,7 +751,7 @@ function Orders() {
           <Table
             caption={t('Orders')}
             empty={t('No orders yet. They appear here when a group you won is confirmed.')}
-            rows={d.orders}
+            rows={d.rows}
             columns={[
               {
                 head: t('Buyer'),
@@ -781,6 +784,7 @@ function Orders() {
           />
         )}
       </Loaded>
+      <Pager page={page} total={query.data?.total ?? 0} onPage={setPage} />
     </>
   )
 }

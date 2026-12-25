@@ -16,6 +16,7 @@ import {
   ButtonLink,
   Checkbox,
   Countdown,
+  DetailSkeleton,
   Dialog,
   Loaded,
   Notice,
@@ -72,7 +73,9 @@ export function GroupPage() {
   )
   return (
     <div className="page py-10">
-      <Loaded query={query}>{(d) => <GroupBody {...d} connected={connected} />}</Loaded>
+      <Loaded query={query} skeleton={<DetailSkeleton />}>
+        {(d) => <GroupBody {...d} connected={connected} />}
+      </Loaded>
     </div>
   )
 }

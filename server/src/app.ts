@@ -1,10 +1,13 @@
 // Builds the Express app. The order of the middleware below matters for security.
+import compression from 'compression'
 import cookieParser from 'cookie-parser'
 import express, { Router } from 'express'
 import helmet from 'helmet'
 import mongoose from 'mongoose'
+import { constants } from 'node:zlib'
 import { z } from 'zod'
 import { config, isProduction } from './config.ts'
+import { clearCacheOnChange } from './lib/cache.ts'
 import { conflict, notFound } from './lib/errors.ts'
 import {
   errorHandler,
@@ -14,8 +17,11 @@ import {
   requireRole,
   sameSiteOnly,
 } from './lib/http.ts'
+import { idempotent } from './lib/idempotency.ts'
 import { drainJobs } from './lib/jobs.ts'
 import { logger } from './lib/logger.ts'
+import { measure } from './lib/metrics.ts'
+import { timeLimit } from './lib/timeout.ts'
 import { Payment } from './models.ts'
 import { payments, signedTestWebhook } from './providers/payments.ts'
 import { limit } from './services/auth.ts'
@@ -31,6 +37,8 @@ app.disable('x-powered-by')
 // The host sits in front of the API in production, so take the visitor's address from it
 if (isProduction) app.set('trust proxy', 1)
 app.use(requestId, helmet())
+// Brotli where the browser supports it, otherwise gzip. Level 4 is fast enough for live answers.
+app.use(compression({ brotli: { params: { [constants.BROTLI_PARAM_QUALITY]: 4 } } }))
 // Only our own website may call the API from a browser
 app.use((req, res, next) => {
   if (req.headers.origin === config.WEB_ORIGIN) {
@@ -42,7 +50,7 @@ app.use((req, res, next) => {
     if (req.method === 'OPTIONS')
       return void res
         .set({
-          'access-control-allow-headers': 'content-type,x-groupdrive',
+          'access-control-allow-headers': 'content-type,x-groupdrive,idempotency-key',
           'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE',
         })
         .sendStatus(204)
@@ -53,11 +61,15 @@ app.use((req, res, next) => {
 // For the hosting service: is the API ready for visitors?
 app.get('/api/health', (_req, res) => {
   const ready = mongoose.connection.readyState === 1
-  res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'starting' })
+  res.status(ready ? 200 : 503).json({
+    status: ready ? 'ok' : 'starting',
+    version: config.RENDER_GIT_COMMIT ?? 'local',
+  })
 })
 
 /** Everything under /api/v1. */
 const api = Router()
+api.use(measure, timeLimit())
 
 // The gateway signs the exact bytes, so this must run before any JSON parsing.
 api.post(
@@ -90,6 +102,8 @@ api.use(identify)
 // File uploads read their own raw body.
 const json = express.json({ limit: '200kb' })
 api.use((req, res, next) => (req.path === '/files' ? next() : json(req, res, next)))
+// Runs after the body is read, because a key only matches the same body
+api.use(idempotent)
 
 if (config.PAYMENT_PROVIDER === 'test' && !isProduction) {
   /** The local test payment page. It sends a signed message through the real webhook route. */
@@ -112,8 +126,8 @@ if (config.PAYMENT_PROVIDER === 'test' && !isProduction) {
 
 // The staff areas check roles before any of their routes run
 api.use('/auth', authRouter)
-api.use('/dealer', dealerRouter)
-api.use('/admin', adminRouter)
+api.use('/dealer', clearCacheOnChange, dealerRouter)
+api.use('/admin', clearCacheOnChange, adminRouter)
 api.use(publicRouter)
 api.use(accountRouter)
 app.use('/api/v1', api)

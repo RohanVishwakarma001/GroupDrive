@@ -1,7 +1,7 @@
 // In-app alerts, email, SMS and the activity log.
 import type { ClientSession } from 'mongoose'
 import { config } from '../config.ts'
-import { enqueue, onJob } from '../lib/jobs.ts'
+import { enqueueMany, onJob } from '../lib/jobs.ts'
 import { emit } from '../lib/realtime.ts'
 import { Audit, Notification, User, type UserDoc } from '../models.ts'
 import { sendAlertSms, sendEmail } from '../providers/messages.ts'
@@ -23,36 +23,36 @@ interface Message {
 
 /** Saves an alert with the change that caused it. Email and SMS go out later as jobs. */
 export async function notify(tx: Tx, userIds: { toString(): string }[], message: Message) {
-  for (const userId of userIds) {
-    if (
-      !(await User.exists({ _id: String(userId), status: { $ne: 'deleted' } }).session(tx.session))
-    )
-      continue
-    const dedupeKey = `${message.key}:${userId}`
-    const result = await Notification.updateOne(
-      { dedupeKey },
-      {
-        $setOnInsert: {
-          user: String(userId),
-          title: message.title,
-          body: message.body ?? '',
-          link: message.link,
-          dedupeKey,
-        },
+  const people = await User.find(
+    { _id: { $in: userIds.map(String) }, status: { $ne: 'deleted' } },
+    '_id',
+  ).session(tx.session)
+  if (!people.length) return
+  const alerts = people.map((user) => ({
+    user: user.id as string,
+    dedupeKey: `${message.key}:${user.id}`,
+  }))
+  const { title, body = '', link } = message
+  const result = await Notification.bulkWrite(
+    alerts.map(({ user, dedupeKey }) => ({
+      updateOne: {
+        filter: { dedupeKey },
+        update: { $setOnInsert: { user, title, body, link, dedupeKey } },
+        upsert: true,
       },
-      { upsert: true, session: tx.session },
-    )
-    if (!result.upsertedCount) continue
-    const data = {
-      userId: String(userId),
-      title: message.title,
-      body: message.body ?? '',
-      link: message.link ?? '',
-    }
-    await enqueue('email', `email:${dedupeKey}`, data, { session: tx.session })
-    if (message.sms) await enqueue('sms', `sms:${dedupeKey}`, data, { session: tx.session })
-    tx.after(() => emit(`user:${userId}`, 'notification.new'))
-  }
+    })),
+    { session: tx.session },
+  )
+  // Only people who did not already have this alert get an email or SMS
+  const added = alerts.filter((_, i) => i in result.upsertedIds)
+  const jobs = (type: string) =>
+    added.map(({ user, dedupeKey }) => ({
+      key: `${type}:${dedupeKey}`,
+      data: { userId: user, title, body, link: link ?? '' },
+    }))
+  await enqueueMany('email', jobs('email'), tx.session)
+  if (message.sms) await enqueueMany('sms', jobs('sms'), tx.session)
+  tx.after(() => added.forEach(({ user }) => emit(`user:${user}`, 'notification.new')))
 }
 
 /** Sends an alert to every active admin and owner. */

@@ -48,8 +48,19 @@ Phases 1-10 can be built without any outside account. Phases 11-13 need yours.
 ## Deployment (no Docker)
 
 1. **Database:** create a MongoDB Atlas cluster. It must support transactions.
-2. **API:** Render web service, always-on plan, Node 24. Build `npm ci --prefix server`; start `npm start --prefix server`; health check `/api/health`. Run **one instance** only.
+2. **API:** create a Render Blueprint from `render.yaml`. It sets up the API on Node 24 and a private Redis cache, and asks for the secret settings. It starts with one server; raise `numInstances` to add more. Render's load balancer shares the traffic.
 3. **Website:** Vercel project with the root directory set to `client`. Build `npm run build`; output `dist`. Set `VITE_API_URL` and `VITE_SUPPORT_EMAIL`. `client/vercel.json` handles page addresses and security headers.
 4. **Domains:** use one parent domain, such as `www.example.in` and `api.example.in`, so login cookies work.
 5. **Settings:** copy every value in `server/.env.example`. The API refuses to start in production with test services.
 6. **First account:** run `npm run create-owner --prefix server -- you@example.com "Your Name"` with the production settings, then open the setup link.
+7. **Automatic deployment:** in GitHub, add the secrets `RENDER_API_KEY` and `RENDER_SERVICE_ID`, and the variable `API_ORIGIN`. Each push to `main` then runs every check, deploys the API, and goes back to the previous version if the new one is unhealthy. Until `API_ORIGIN` is set, nothing is deployed.
+
+A rollback restores code, not data. Keep database changes compatible with the previous version.
+
+## Backups
+
+- Turn on Atlas backups as the main protection. As a second copy, the API saves an encrypted backup to file storage once a day. It keeps seven daily and four weekly copies.
+- **Keep `ENCRYPTION_KEY` somewhere safe outside Render.** Without it, these backups can't be opened.
+- They cover the database only. Turn on S3 versioning to protect uploaded files.
+- To restore, set `MONGODB_URI` to an empty database, then run `npm run restore --prefix server -- backup-day-3.bin`. It refuses to run if the database has data.
+- The whole backup is built in memory, which suits a pilot. Rely on Atlas alone once the database passes a few hundred megabytes.

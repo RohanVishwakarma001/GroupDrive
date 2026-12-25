@@ -2,6 +2,7 @@
 // so another gateway can be added here without changing the deal logic.
 import { createHmac, randomUUID } from 'node:crypto'
 import { config } from '../config.ts'
+import { breaker } from '../lib/breaker.ts'
 import { safeEqual } from '../lib/crypto.ts'
 
 export interface OrderInput {
@@ -107,18 +108,23 @@ function cashfree(): PaymentProvider {
     config.CASHFREE_ENV === 'production'
       ? 'https://api.cashfree.com/pg'
       : 'https://sandbox.cashfree.com/pg'
+  const guarded = breaker('payment')
   const call = async (method: string, path: string, body?: object, idempotencyKey?: string) => {
-    const response = await fetch(base + path, {
-      method,
-      headers: {
-        'x-client-id': config.CASHFREE_CLIENT_ID!,
-        'x-client-secret': config.CASHFREE_CLIENT_SECRET!,
-        'x-api-version': '2026-01-01',
-        'content-type': 'application/json',
-        ...(idempotencyKey ? { 'x-idempotency-key': idempotencyKey } : {}),
-      },
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(15_000),
+    const response = await guarded(async () => {
+      const r = await fetch(base + path, {
+        method,
+        headers: {
+          'x-client-id': config.CASHFREE_CLIENT_ID!,
+          'x-client-secret': config.CASHFREE_CLIENT_SECRET!,
+          'x-api-version': '2026-01-01',
+          'content-type': 'application/json',
+          ...(idempotencyKey ? { 'x-idempotency-key': idempotencyKey } : {}),
+        },
+        body: body ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout(15_000),
+      })
+      if (r.status >= 500) throw new Error(`Payment gateway is down (${r.status})`)
+      return r
     })
     const data = (await response.json().catch(() => ({}))) as Record<string, any>
     return { ok: response.ok, status: response.status, data }

@@ -17,6 +17,7 @@ import {
   type VariantMinimum,
 } from '../../../shared/rules.ts'
 import { isDuplicate, transaction } from '../db.ts'
+import { clearCache } from '../lib/cache.ts'
 import { badRequest, conflict, notFound } from '../lib/errors.ts'
 import { emit } from '../lib/realtime.ts'
 import {
@@ -57,7 +58,9 @@ const linkTo = (group: GroupDoc) => `/groups/${group.id}`
 async function save(tx: Tx, group: GroupDoc) {
   group.version += 1
   await group.save({ session: tx.session })
-  tx.after(() => {
+  tx.after(async () => {
+    // First clear the cache, because the event makes browsers load the group again
+    await clearCache()
     emit(`group:${group.id}`, 'group.changed', { id: group.id, version: group.version })
     emit('admin', 'ops.changed')
   })
@@ -111,24 +114,33 @@ export const eligibleDealers = (brand: unknown, city: string) =>
 
 // ---------- Joining and leaving ----------
 
-/** The accepted agreement with the best minimum discounts, from a dealer who can be paid. */
-export async function findAgreement(carId: unknown, city: string) {
+/** For each car, the accepted agreement with the best minimum discounts, from a dealer who can be paid. */
+export async function findAgreements(carIds: unknown[], city: string) {
   const agreements = await Agreement.find({
-    car: carId as string,
+    car: { $in: carIds as string[] },
     city,
     status: 'accepted',
     validUntil: { $gt: new Date() },
   })
-  const usable = []
-  for (const agreement of agreements) {
-    if (await Dealer.exists({ _id: agreement.dealer, status: 'verified', vendorApproved: true }))
-      usable.push(agreement)
-  }
+  const dealers = await Dealer.find(
+    { _id: { $in: agreements.map((a) => a.dealer) }, status: 'verified', vendorApproved: true },
+    '_id',
+  )
+  const usable = new Set(dealers.map((d) => d.id as string))
   const worth = (a: (typeof agreements)[number]) =>
     a.minimums.reduce((sum, m) => sum + (m.tiers.at(-1)?.discountPaise ?? 0), 0) /
     (a.minimums.length || 1)
-  return usable.sort((a, b) => worth(b) - worth(a))[0] ?? null
+  const best = new Map<string, (typeof agreements)[number]>()
+  for (const agreement of agreements) {
+    const current = best.get(String(agreement.car))
+    if (usable.has(String(agreement.dealer)) && (!current || worth(agreement) > worth(current)))
+      best.set(String(agreement.car), agreement)
+  }
+  return best
 }
+/** The best usable agreement for one car, or null. */
+export const findAgreement = async (carId: unknown, city: string) =>
+  (await findAgreements([carId], city)).get(String(carId)) ?? null
 
 /** Reserves a place, or a waitlist place when the group is full. Must run inside a transaction. */
 async function takeSeat(

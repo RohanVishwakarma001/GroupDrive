@@ -1,5 +1,5 @@
 // Buyer pages: account, profile, alerts, payments and orders.
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { keepPreviousData, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { Link, useNavigate, useParams } from 'react-router'
 import type { GroupState } from '../../../shared/rules.ts'
@@ -28,6 +28,7 @@ import {
   Input,
   Loaded,
   Notice,
+  Pager,
   Problem,
   Select,
   Tag,
@@ -327,7 +328,7 @@ export function SettingsPage() {
 /** Alerts for any role. */
 export function NotificationsPage() {
   useTitle(t('Alerts'))
-  const client = useQueryClient()
+  const [page, setPage] = useState(1)
   interface Alert {
     id: string
     title: string
@@ -336,29 +337,35 @@ export function NotificationsPage() {
     read: boolean
     at: string
   }
+  interface Alerts {
+    unread: number
+    total: number
+    notifications: Alert[]
+  }
   const query = useQuery({
-    queryKey: ['notifications'],
-    queryFn: () => api<{ unread: number; notifications: Alert[] }>('/notifications'),
+    queryKey: ['notifications', page],
+    queryFn: () => api<Alerts>(`/notifications?page=${page}`),
+    placeholderData: keepPreviousData,
   })
-  const read = useAction(() => api('/notifications/read', 'POST'))
+  const read = useAction(() => api('/notifications/read', 'POST'), {
+    key: ['notifications'],
+    update: (d: Alerts) => ({
+      ...d,
+      unread: 0,
+      notifications: d.notifications.map((n) => ({ ...n, read: true })),
+    }),
+  })
   return (
     <div className="page max-w-3xl py-10">
       <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
         <h1>{t('Alerts')}</h1>
         {Boolean(query.data?.unread) && (
-          <Button
-            look="quiet"
-            small
-            busy={read.busy}
-            onClick={async () => {
-              await read.run()
-              void client.invalidateQueries({ queryKey: ['notifications'] })
-            }}
-          >
+          <Button look="quiet" small onClick={() => void read.run()}>
             {t('Mark all as read')}
           </Button>
         )}
       </div>
+      <Problem error={read.error} />
       <Loaded query={query}>
         {(d) =>
           d.notifications.length ? (
@@ -387,6 +394,7 @@ export function NotificationsPage() {
           )
         }
       </Loaded>
+      <Pager page={page} total={query.data?.total ?? 0} onPage={setPage} />
     </div>
   )
 }

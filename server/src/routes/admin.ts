@@ -4,8 +4,11 @@ import { z } from 'zod'
 import { discountAt, TIMED, type DealRules, type GroupState } from '../../../shared/rules.ts'
 import { config, isProduction } from '../config.ts'
 import { transaction } from '../db.ts'
+import { breakerStates } from '../lib/breaker.ts'
 import { badRequest, conflict, forbidden, notFound } from '../lib/errors.ts'
 import { idParam, objectId, PAGE_SIZE, pageQuery, requireRole, text } from '../lib/http.ts'
+import { speedReport } from '../lib/metrics.ts'
+import { redis } from '../lib/redis.ts'
 import { retryJob } from '../lib/jobs.ts'
 import { disconnectUser } from '../lib/realtime.ts'
 import {
@@ -170,16 +173,34 @@ adminRouter.post('/buyers/:id/status', async (req, res) => {
 })
 
 // ---------- Dealers ----------
-/** All dealers with their documents. */
-adminRouter.get('/dealers', async (_req, res) => {
+/** Every dealer's name and brands, for choosing one in a form. */
+adminRouter.get('/dealer-names', async (_req, res) => {
+  const dealers = await Dealer.find({}, 'legalName brands').sort({ legalName: 1 }).lean()
+  res.json({
+    dealers: dealers.map((d) => ({
+      id: String(d._id),
+      legalName: d.legalName,
+      brandIds: d.brands.map(String),
+    })),
+  })
+})
+/** Dealers with their documents. */
+adminRouter.get('/dealers', async (req, res) => {
+  const { page } = pageQuery.parse(req.query)
+  const total = await Dealer.countDocuments()
   const dealers = (await Dealer.find()
     .sort({ createdAt: -1 })
+    .skip((page - 1) * PAGE_SIZE)
+    .limit(PAGE_SIZE)
     .populate('user', 'email status totpEnabled')
     .populate('brands', 'name')
     .lean()) as any[]
-  const documents = await DealerDocument.find().sort({ createdAt: -1 }).lean()
+  const documents = await DealerDocument.find({ dealer: { $in: dealers.map((d) => d._id) } })
+    .sort({ createdAt: -1 })
+    .lean()
   res.json({
-    dealers: dealers.map((d) => ({
+    total,
+    rows: dealers.map((d) => ({
       id: String(d._id),
       legalName: d.legalName,
       gstin: d.gstin,
@@ -823,7 +844,8 @@ adminRouter.get('/audit', async (req, res) => {
 })
 /** Connected services, failed jobs, the admin team and deal rules. */
 adminRouter.get('/system', async (req, res) => {
-  const [rules, jobs, staff] = await Promise.all([
+  const [speed, rules, jobs, staff] = await Promise.all([
+    speedReport(new Date(Date.now() - 24 * 3_600_000)),
     getRules(),
     Job.find({ state: 'failed' }).sort({ updatedAt: -1 }).limit(50),
     User.find({ role: { $in: ['admin', 'owner'] } }),
@@ -837,6 +859,9 @@ adminRouter.get('/system', async (req, res) => {
       email: config.EMAIL_PROVIDER,
       files: config.FILE_STORAGE,
     },
+    cache: !redis ? 'off' : redis.status === 'ready' ? 'working' : 'down',
+    breakers: breakerStates(),
+    speed: { ...speed, routes: speed.routes.slice(0, 10) },
     jobs: jobs.map((j) => ({ id: j.id, type: j.type, error: j.lastError, at: j.updatedAt })),
     staff: staff.map((s) => ({
       id: s.id,

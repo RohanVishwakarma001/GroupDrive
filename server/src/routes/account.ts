@@ -2,7 +2,7 @@
 import express, { Router } from 'express'
 import { z } from 'zod'
 import { badRequest, forbidden, notFound } from '../lib/errors.ts'
-import { idParam, objectId, requireRole, text } from '../lib/http.ts'
+import { idParam, objectId, requireRole, text, PAGE_SIZE, pageQuery } from '../lib/http.ts'
 import { randomToken } from '../lib/crypto.ts'
 import {
   Car,
@@ -19,6 +19,7 @@ import {
   User,
   Variant,
 } from '../models.ts'
+import { toWebp } from '../lib/images.ts'
 import { detectType, getFile, putFile } from '../providers/storage.ts'
 import { limit } from '../services/auth.ts'
 import {
@@ -38,7 +39,7 @@ accountRouter.get('/account', requireRole('buyer'), async (req, res) => {
   const buyer = req.user!._id
   const members = await Member.find({ buyer }).sort({ updatedAt: -1 }).limit(50)
   const groups = await Group.find({ _id: { $in: members.map((m) => m.group) } })
-  const orders = await Order.find({ buyer }).sort({ createdAt: -1 })
+  const orders = await Order.find({ buyer }).sort({ createdAt: -1 }).limit(50)
   const cars = await Car.find({
     _id: { $in: [...groups.map((g) => g.car), ...orders.map((o) => o.car)] },
   })
@@ -174,15 +175,21 @@ accountRouter.post('/orders/:id/review', requireRole('buyer'), async (req, res) 
 
 // ---------- Notifications (all roles) ----------
 const anyone = requireRole('buyer', 'dealer', 'admin', 'owner')
-/** The latest 50 alerts and the unread count. */
+/** Alerts, newest first, and the unread count. */
 accountRouter.get('/notifications', anyone, async (req, res) => {
   const user = req.user!._id
-  const [items, unread] = await Promise.all([
-    Notification.find({ user }).sort({ createdAt: -1 }).limit(50),
+  const { page } = pageQuery.parse(req.query)
+  const [items, total, unread] = await Promise.all([
+    Notification.find({ user })
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * PAGE_SIZE)
+      .limit(PAGE_SIZE),
+    Notification.countDocuments({ user }),
     Notification.countDocuments({ user, readAt: null }),
   ])
   res.json({
     unread,
+    total,
     notifications: items.map((n) => ({
       id: n.id,
       title: n.title,
@@ -219,12 +226,15 @@ accountRouter.post(
       (!['admin', 'owner'].includes(req.user!.role) || contentType === 'application/pdf')
     )
       throw forbidden()
-    const key = `${randomToken()}.${contentType.split('/')[1]}`
-    await putFile(key, body, contentType)
+    // Car photos become small WebP files. Receipts and documents are kept exactly as sent.
+    const content = isPublic ? await toWebp(body) : body
+    const type = isPublic ? 'image/webp' : contentType
+    const key = `${randomToken()}.${type.split('/')[1]}`
+    await putFile(key, content, type)
     const file = await File.create({
       key,
-      contentType,
-      size: body.length,
+      contentType: type,
+      size: content.length,
       public: isPublic,
       uploadedBy: req.user!._id,
       name: String(req.query.name ?? '').slice(0, 120),
@@ -263,7 +273,10 @@ accountRouter.get('/files/:id', async (req, res) => {
     throw notFound('File')
   const body = await getFile(file.key)
   res.setHeader('content-type', file.contentType)
-  res.setHeader('cache-control', file.public ? 'public, max-age=86400' : 'private, no-store')
+  res.setHeader(
+    'cache-control',
+    file.public ? 'public, max-age=31536000, immutable' : 'private, no-store',
+  )
   res.setHeader('content-security-policy', "default-src 'none'; sandbox")
   if (file.public) res.setHeader('cross-origin-resource-policy', 'cross-origin')
   res.send(body)

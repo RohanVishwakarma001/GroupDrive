@@ -39,7 +39,11 @@ export async function connectDatabase(): Promise<void> {
         : 'Using a temporary test database',
     )
   }
-  await mongoose.connect(uri)
+  await mongoose.connect(uri, {
+    maxPoolSize: 20,
+    serverSelectionTimeoutMS: 10_000,
+    socketTimeoutMS: 60_000,
+  })
   // Collections and unique indexes must exist before the first transaction.
   await Promise.all(Object.values(mongoose.models).map((m) => m.init()))
 }

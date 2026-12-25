@@ -538,6 +538,31 @@ const jobSchema = new Schema(
 jobSchema.index({ state: 1, runAt: 1 })
 jobSchema.index({ doneAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 })
 
+/** Answers to changes already made, so a repeated request is not run twice. Kept for a day. */
+const idempotencySchema = new Schema(
+  {
+    _id: String,
+    bodyHash: { type: String, required: true },
+    status: Number,
+    response: mixed,
+    lockedUntil: { type: Date, required: true },
+  },
+  opts,
+)
+idempotencySchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 })
+/** Response times for one route in one hour, added up across all servers. Kept for two weeks. */
+const metricSchema = new Schema(
+  {
+    hour: { type: Date, required: true },
+    route: { type: String, required: true },
+    counts: { type: mixed, default: {} },
+    errorCount: { type: Number, default: 0 },
+  },
+  opts,
+)
+metricSchema.index({ hour: 1, route: 1 }, { unique: true })
+metricSchema.index({ hour: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 14 })
+
 /** Creates a model with types taken from its schema. */
 const model = <S extends Schema>(name: string, schema: S) =>
   mongoose.model<InferSchemaType<S>>(name, schema as never)
@@ -572,6 +597,8 @@ export const Notification = model('Notification', notificationSchema)
 export const Audit = model('Audit', auditSchema)
 export const Setting = mongoose.model('Setting', settingSchema)
 export const Job = model('Job', jobSchema)
+export const Idempotency = mongoose.model('Idempotency', idempotencySchema)
+export const Metric = model('Metric', metricSchema)
 
 /** Types for documents loaded from the database. */
 export type UserDoc = HydratedDocument<InferSchemaType<typeof userSchema>>
