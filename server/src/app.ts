@@ -1,3 +1,4 @@
+// Builds the Express app. The order of the middleware below matters for security.
 import cookieParser from 'cookie-parser'
 import express, { Router } from 'express'
 import helmet from 'helmet'
@@ -5,7 +6,14 @@ import mongoose from 'mongoose'
 import { z } from 'zod'
 import { config, isProduction } from './config.ts'
 import { conflict, notFound } from './lib/errors.ts'
-import { errorHandler, identify, notFoundHandler, requestId, requireRole, sameSiteOnly } from './lib/http.ts'
+import {
+  errorHandler,
+  identify,
+  notFoundHandler,
+  requestId,
+  requireRole,
+  sameSiteOnly,
+} from './lib/http.ts'
 import { drainJobs } from './lib/jobs.ts'
 import { logger } from './lib/logger.ts'
 import { Payment } from './models.ts'
@@ -20,37 +28,60 @@ import { publicRouter } from './routes/public.ts'
 
 export const app = express()
 app.disable('x-powered-by')
+// The host sits in front of the API in production, so take the visitor's address from it
 if (isProduction) app.set('trust proxy', 1)
 app.use(requestId, helmet())
+// Only our own website may call the API from a browser
 app.use((req, res, next) => {
   if (req.headers.origin === config.WEB_ORIGIN) {
-    res.set({ 'access-control-allow-origin': config.WEB_ORIGIN, 'access-control-allow-credentials': 'true', vary: 'Origin' })
-    if (req.method === 'OPTIONS') return void res.set({ 'access-control-allow-headers': 'content-type,x-groupdrive', 'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE' }).sendStatus(204)
+    res.set({
+      'access-control-allow-origin': config.WEB_ORIGIN,
+      'access-control-allow-credentials': 'true',
+      vary: 'Origin',
+    })
+    if (req.method === 'OPTIONS')
+      return void res
+        .set({
+          'access-control-allow-headers': 'content-type,x-groupdrive',
+          'access-control-allow-methods': 'GET,POST,PUT,PATCH,DELETE',
+        })
+        .sendStatus(204)
   }
   next()
 })
 
+// For the hosting service: is the API ready for visitors?
 app.get('/api/health', (_req, res) => {
   const ready = mongoose.connection.readyState === 1
   res.status(ready ? 200 : 503).json({ status: ready ? 'ok' : 'starting' })
 })
 
+/** Everything under /api/v1. */
 const api = Router()
 
 // The gateway signs the exact bytes, so this must run before any JSON parsing.
-api.post('/webhooks/payments', express.raw({ type: () => true, limit: '200kb' }), async (req, res) => {
-  const event = Buffer.isBuffer(req.body) ? payments.readWebhook(req.body, req.headers) : null
-  if (!event) return void res.status(401).json({ error: { code: 'bad_signature', message: 'Signature check failed.' } })
-  await receiveWebhook(event)
-  res.json({ ok: true })
-  void drainJobs().catch((error) => logger.error({ err: error }, 'Could not process jobs'))
-})
+api.post(
+  '/webhooks/payments',
+  express.raw({ type: () => true, limit: '200kb' }),
+  async (req, res) => {
+    const event = Buffer.isBuffer(req.body) ? payments.readWebhook(req.body, req.headers) : null
+    if (!event)
+      return void res
+        .status(401)
+        .json({ error: { code: 'bad_signature', message: 'Signature check failed.' } })
+    await receiveWebhook(event)
+    res.json({ ok: true })
+    void drainJobs().catch((error) => logger.error({ err: error }, 'Could not process jobs'))
+  },
+)
 
+// Answers can be private, so nothing is cached
 api.use((_req, res, next) => {
   res.setHeader('cache-control', 'no-store')
   next()
 })
 api.use(cookieParser(), sameSiteOnly)
+// At most 300 changes a minute from one address
 api.use(async (req, _res, next) => {
   if (req.method !== 'GET') await limit(`write:${req.ip}`, 300, 60)
   next()
@@ -64,7 +95,10 @@ if (config.PAYMENT_PROVIDER === 'test' && !isProduction) {
   /** The local test payment page. It sends a signed message through the real webhook route. */
   api.post('/test-payments/:orderId', requireRole('buyer'), async (req, res) => {
     const { success } = z.object({ success: z.boolean() }).parse(req.body)
-    const payment = await Payment.findOne({ orderId: String(req.params.orderId), buyer: req.user!._id })
+    const payment = await Payment.findOne({
+      orderId: String(req.params.orderId),
+      buyer: req.user!._id,
+    })
     if (!payment) throw notFound('Payment')
     if (payment.state !== 'created') throw conflict('This test payment is already finished.')
     const message = signedTestWebhook(payment.orderId, payment.amountPaise, success)
@@ -76,6 +110,7 @@ if (config.PAYMENT_PROVIDER === 'test' && !isProduction) {
   })
 }
 
+// The staff areas check roles before any of their routes run
 api.use('/auth', authRouter)
 api.use('/dealer', dealerRouter)
 api.use('/admin', adminRouter)

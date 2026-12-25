@@ -11,6 +11,7 @@ You need Node.js 24 or later. Docker is not used.
 ## Setup
 
 ```
+npm install
 npm install --prefix server
 npm install --prefix client
 ```
@@ -47,11 +48,16 @@ These accounts are only added to the local database, never when `MONGODB_URI` is
 ## Check
 
 ```
+npm run lint
+npm run format:check
 npm run typecheck --prefix server
 npm test --prefix server
-npm run lint --prefix client
 npm run build --prefix client
 ```
+
+`npm run format` tidies every file with Prettier, and `npm run lint:fix` fixes what ESLint can.
+
+The root `package.json` holds only these two tools. It uses TypeScript 6 because ESLint's TypeScript plugin does not support version 7 yet. The website and API still use TypeScript 7.
 
 ## Settings
 

@@ -1,7 +1,9 @@
+// Reads and checks every setting from the environment. Other files use `config`, never process.env.
 import { z } from 'zod'
 
 const optional = z.string().optional()
 
+/** Defaults suit local development. Production must set the real values. */
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().default(5000),
@@ -11,7 +13,10 @@ const schema = z.object({
   MONGODB_URI: optional,
   JWT_SECRET: z.string().min(32).default('development-only-secret-change-me-please'),
   // 32 bytes, hex encoded. Encrypts authenticator secrets.
-  ENCRYPTION_KEY: z.string().regex(/^[0-9a-f]{64}$/i).default('00'.repeat(32)),
+  ENCRYPTION_KEY: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/i)
+    .default('00'.repeat(32)),
   PAYMENT_PROVIDER: z.enum(['test', 'cashfree']).default('test'),
   CASHFREE_ENV: z.enum(['sandbox', 'production']).default('sandbox'),
   CASHFREE_CLIENT_ID: optional,
@@ -45,17 +50,20 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   need(c.SMS_PROVIDER === 'msg91', ['MSG91_AUTH_KEY', 'MSG91_OTP_TEMPLATE', 'MSG91_ALERT_TEMPLATE'])
   need(c.EMAIL_PROVIDER === 'smtp', ['SMTP_URL'])
   need(c.FILE_STORAGE === 's3', ['S3_BUCKET'])
-  if (c.CASHFREE_ENV === 'production' && c.LIVE_PAYMENTS_APPROVED !== 'yes') problems.push('LIVE_PAYMENTS_APPROVED must be "yes" for live payments')
+  if (c.CASHFREE_ENV === 'production' && c.LIVE_PAYMENTS_APPROVED !== 'yes')
+    problems.push('LIVE_PAYMENTS_APPROVED must be "yes" for live payments')
   if (c.NODE_ENV === 'production') {
     need(true, ['MONGODB_URI'])
     if (c.PAYMENT_PROVIDER === 'test') problems.push('PAYMENT_PROVIDER must not be "test"')
-    if (c.PAYMENT_PROVIDER === 'cashfree' && c.CASHFREE_ENV === 'sandbox') problems.push('CASHFREE_ENV must be "production"')
+    if (c.PAYMENT_PROVIDER === 'cashfree' && c.CASHFREE_ENV === 'sandbox')
+      problems.push('CASHFREE_ENV must be "production"')
     if (c.SMS_PROVIDER === 'console') problems.push('SMS_PROVIDER must not be "console"')
     if (c.EMAIL_PROVIDER === 'console') problems.push('EMAIL_PROVIDER must not be "console"')
     if (c.FILE_STORAGE === 'local') problems.push('FILE_STORAGE must not be "local"')
     if (c.JWT_SECRET.startsWith('development-only')) problems.push('JWT_SECRET must be set')
     if (/^0+$/.test(c.ENCRYPTION_KEY)) problems.push('ENCRYPTION_KEY must be set')
-    if (!c.WEB_ORIGIN.startsWith('https://') || !c.API_ORIGIN.startsWith('https://')) problems.push('WEB_ORIGIN and API_ORIGIN must use https')
+    if (!c.WEB_ORIGIN.startsWith('https://') || !c.API_ORIGIN.startsWith('https://'))
+      problems.push('WEB_ORIGIN and API_ORIGIN must use https')
   }
   if (problems.length) throw new Error(`Invalid configuration:\n- ${problems.join('\n- ')}`)
   return c
