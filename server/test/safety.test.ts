@@ -3,10 +3,12 @@ import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import request from 'supertest'
 import { io as connect } from 'socket.io-client'
+import { and, eq, inArray } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
 import { app } from '../src/app.ts'
-import { Ledger, Member, Notification, Order, Payment, Session, User } from '../src/models.ts'
+import { db } from '../src/db.ts'
 import { signedTestWebhook } from '../src/providers/payments.ts'
+import { ledger, members, notifications, orders, payments, sessions, users } from '../src/schema.ts'
 import { refreshSession, startSession } from '../src/services/auth.ts'
 import { startRealtime } from '../src/lib/realtime.ts'
 import {
@@ -29,6 +31,10 @@ import {
 
 useDatabase()
 
+/** The payment for an order at the gateway. */
+const paymentFor = async (orderId: string) =>
+  (await db.query.payments.findFirst({ where: eq(payments.orderId, orderId) }))!
+
 describe('places and reservations', () => {
   it('gives the last place to exactly one of 50 people', async () => {
     const m = await market({ minBuyers: 2, maxBuyers: 2, tierSizes: [2], waitlistMax: 0 })
@@ -39,14 +45,27 @@ describe('places and reservations', () => {
     )
     expect(results.filter((r) => r.status === 200)).toHaveLength(1)
     expect(results.filter((r) => r.status === 409)).toHaveLength(49)
-    expect(await Member.countDocuments({ group: id, state: 'reserved' })).toBe(2)
-    expect((await loadGroup(id)).reservedCount).toBe(2)
     expect(
-      await User.countDocuments({
-        _id: { $in: rest.map((b) => b.user._id) },
-        activeReservations: 1,
-      }),
+      await db.$count(members, and(eq(members.groupId, id), eq(members.state, 'reserved'))),
+    ).toBe(2)
+    expect((await loadGroup(id)).reservedCount).toBe(2)
+    const ids = rest.map((b) => b.user.id)
+    expect(
+      await db.$count(users, and(inArray(users.id, ids), eq(users.activeReservations, 1))),
     ).toBe(1)
+  })
+  it('holds the three-reservation limit when joining many groups at once', async () => {
+    const buyer = await newBuyer()
+    const joins: { id: string; variantId: string }[] = []
+    for (let i = 0; i < 5; i++) {
+      const m = await market({ minBuyers: 2, maxBuyers: 4, tierSizes: [2] }, 1)
+      joins.push({ id: await filledGroup(m, await newBuyers(1)), variantId: m.variants[0]!.id })
+    }
+    const results = await Promise.all(
+      joins.map((j) => buyer.post(`/groups/${j.id}/join`, { variantId: j.variantId })),
+    )
+    expect(results.map((r) => r.status).sort()).toEqual([200, 200, 200, 409, 409])
+    expect(await db.$count(members, eq(members.buyerId, buyer.user.id))).toBe(3)
   })
   it('allows one open group per car, three reservations, and one paid token', async () => {
     const buyer = await newBuyer()
@@ -76,14 +95,17 @@ describe('places and reservations', () => {
       .post(`/groups/${groups[0]}/join`, { variantId: markets[0]!.variants[0]!.id })
       .expect(200)
     await pay(buyer, groups[0]!)
-    expect(await Member.countDocuments({ buyer: buyer.user._id, state: 'released' })).toBe(2)
+    const own = eq(members.buyerId, buyer.user.id)
+    expect(await db.$count(members, and(own, eq(members.state, 'released')))).toBe(2)
     expect(
       (await buyer.post(`/groups/${groups[1]}/join`, { variantId: markets[1]!.variants[0]!.id }))
         .body.error.code,
     ).toBe('token_held')
     await buyer.post(`/groups/${groups[0]}/leave`).expect(200)
     await drainJobs()
-    expect((await Payment.findOne({ buyer: buyer.user._id }))!.state).toBe('refunded')
+    expect(
+      await db.query.payments.findMany({ where: eq(payments.buyerId, buyer.user.id) }),
+    ).toMatchObject([{ state: 'refunded' }])
   })
   it('moves the waitlist up when someone leaves', async () => {
     const m = await market({ minBuyers: 3, maxBuyers: 3, tierSizes: [3], waitlistMax: 1 }, 1)
@@ -95,9 +117,9 @@ describe('places and reservations', () => {
     ).toBe('group_full')
     await buyers[0]!.post(`/groups/${id}/leave`).expect(200)
     expect(await loadGroup(id)).toMatchObject({ reservedCount: 3, waitlistCount: 0 })
-    expect((await Member.findOne({ group: id, buyer: buyers[3]!.user._id }))!.state).toBe(
-      'reserved',
-    )
+    expect(
+      await db.query.members.findFirst({ where: eq(members.buyerId, buyers[3]!.user.id) }),
+    ).toMatchObject({ groupId: id, state: 'reserved' })
   })
 })
 
@@ -115,8 +137,8 @@ describe('payment messages', () => {
       ...webhook,
       headers: { ...webhook.headers, 'x-idempotency-key': 'another-delivery' },
     })
-    const payment = await Payment.findOne({ orderId })
-    expect(await Ledger.countDocuments({ payment: payment!._id })).toBe(2)
+    const payment = await paymentFor(orderId)
+    expect(await db.$count(ledger, eq(ledger.paymentId, payment.id))).toBe(2)
     expect((await loadGroup(id)).paidCount).toBe(1)
   })
   it('refuses fake, edited and old messages', async () => {
@@ -139,7 +161,7 @@ describe('payment messages', () => {
         })
       ).status,
     ).toBe(401)
-    expect((await Payment.findOne({ orderId }))!.state).toBe('created')
+    expect((await paymentFor(orderId)).state).toBe('created')
   })
   it('holds a wrong amount for review and does not give a place', async () => {
     const { buyers, id } = await setup()
@@ -148,7 +170,27 @@ describe('payment messages', () => {
       .pop()
     await sendWebhook(signedTestWebhook(orderId, 100, true))
     expect((await loadGroup(id)).paidCount).toBe(0)
-    expect((await Payment.findOne({ orderId }))!.problem).toContain('Expected')
+    expect((await paymentFor(orderId)).problem).toContain('Expected')
+    // They must not be asked to pay again while we hold their money
+    const again = await buyers[0]!.post(`/groups/${id}/token`).expect(409)
+    expect(again.body.error.code).toBe('payment_review')
+  })
+  it('accepts a late payment for an abandoned attempt, and refunds the second one', async () => {
+    const { buyers, id } = await setup()
+    const start = async () =>
+      (await buyers[0]!.post(`/groups/${id}/token`).expect(200)).body.checkout.path
+        .split('/')
+        .pop() as string
+    const first = await start()
+    await db.update(payments).set({ state: 'failed' }).where(eq(payments.orderId, first))
+    const second = await start()
+    expect(second).not.toBe(first)
+    await sendWebhook(signedTestWebhook(first, 500_000, true))
+    expect((await paymentFor(first)).state).toBe('paid')
+    await sendWebhook(signedTestWebhook(second, 500_000, true))
+    expect((await paymentFor(second)).state).toBe('refunded')
+    expect((await paymentFor(first)).state).toBe('paid')
+    expect((await loadGroup(id)).paidCount).toBe(1)
   })
   it('refunds a payment that arrives after leaving', async () => {
     const { buyers, id } = await setup()
@@ -157,19 +199,19 @@ describe('payment messages', () => {
       .pop()
     await buyers[0]!.post(`/groups/${id}/leave`).expect(200)
     await sendWebhook(signedTestWebhook(orderId, 500_000, true))
-    expect((await Payment.findOne({ orderId }))!.state).toBe('refunded')
+    expect((await paymentFor(orderId)).state).toBe('refunded')
     expect((await loadGroup(id)).paidCount).toBe(0)
   })
   it('reuses one checkout for repeated clicks', async () => {
     const { buyers, id } = await setup()
     await Promise.all([1, 2, 3].map(() => buyers[0]!.post(`/groups/${id}/token`)))
-    expect(await Payment.countDocuments({ buyer: buyers[0]!.user._id })).toBe(1)
+    expect(await db.$count(payments, eq(payments.buyerId, buyers[0]!.user.id))).toBe(1)
   })
 })
 
 describe('access', () => {
   it('refuses the wrong role on every protected area', async () => {
-    const id = 'a'.repeat(24)
+    const id = '01900000-0000-7000-8000-000000000000'
     const [nobody, buyer, admin] = [await client(), await newBuyer(), await newStaff('admin')]
     const dealer = (await market({}, 1)).dealers[0]!
     const adminPaths = [
@@ -258,12 +300,18 @@ describe('access', () => {
       .set('origin', 'https://evil.example')
       .expect(403)
   })
-  it('refuses database operators in input', async () => {
+  it('refuses input that is not plain text, and treats search text literally', async () => {
     const c = await client()
     await c.post('/auth/otp/verify', { phone: { $gt: '' }, code: '123456' }).expect(400)
     await c
       .post('/auth/staff/login', { email: { $ne: null }, password: 'x', code: '123456' })
       .expect(400)
+    const admin = await newStaff('admin')
+    const buyer = await newBuyer()
+    const search = async (q: string) =>
+      (await admin.get(`/admin/buyers?search=${encodeURIComponent(q)}`).expect(200)).body.total
+    expect(await search(buyer.user.name!.toUpperCase())).toBeGreaterThan(0)
+    for (const q of ['%', '_', '\\', "' or 1=1 --"]) expect(await search(q), q).toBe(0)
   })
 })
 
@@ -292,10 +340,10 @@ describe('login', () => {
     const buyer = await newBuyer()
     const first = await startSession(buyer.user)
     const second = await refreshSession(first.refresh)
-    await Session.updateOne(
-      { _id: first.refresh.split('.')[0] },
-      { $set: { rotatedAt: new Date(0) } },
-    )
+    await db
+      .update(sessions)
+      .set({ rotatedAt: new Date(0) })
+      .where(eq(sessions.id, first.refresh.split('.')[0]!))
     await expect(refreshSession(first.refresh)).rejects.toThrow()
     await expect(refreshSession(second.refresh!)).rejects.toThrow()
   })
@@ -307,9 +355,19 @@ describe('login', () => {
     await buyers[0]!.delete('/auth/me').expect(409)
     await buyers[0]!.post(`/groups/${id}/leave`).expect(200)
     await buyers[0]!.delete('/auth/me').expect(200)
-    const user = await User.findById(buyers[0]!.user._id)
-    expect(user!.phone).toBeUndefined()
-    expect(await Notification.countDocuments({ user: user!._id })).toBe(0)
+    const { id: userId } = buyers[0]!.user
+    const user = await db.query.users.findFirst({ where: eq(users.id, userId) })
+    expect(user).toMatchObject({ phone: null, email: null, status: 'deleted' })
+    expect(await db.$count(notifications, eq(notifications.userId, userId))).toBe(0)
+  })
+  it('asks people with a login from the old database to log in again', async () => {
+    const oldId = 'a'.repeat(24)
+    await expect(refreshSession(`${oldId}.secret`)).rejects.toThrow()
+    await request(app)
+      .post('/api/v1/auth/refresh')
+      .set('x-groupdrive', '1')
+      .set('cookie', `gd_refresh=${oldId}.secret`)
+      .expect(401)
   })
 })
 
@@ -357,7 +415,9 @@ describe('live updates', () => {
     await advance(id)
     for (const b of buyers)
       await b.post(`/groups/${id}/confirm`, { terms: true, shareContact: true }).expect(200)
-    const order = await Order.findOne({ group: id, buyer: buyers[0]!.user._id })
+    const order = await db.query.orders.findFirst({
+      where: and(eq(orders.groupId, id), eq(orders.buyerId, buyers[0]!.user.id)),
+    })
     await m.dealers[0]!.post(`/dealer/orders/${order!.id}/receipt`, {
       fileId: await receiptFile(m.dealers[0]!.user),
     }).expect(200)
@@ -367,7 +427,9 @@ describe('live updates', () => {
     rivalEvents.length = 0
     await drainJobs()
     await new Promise((r) => setTimeout(r, 300))
-    expect((await Payment.findOne({ member: order!.member }))!.state).toBe('split')
+    expect(
+      await db.query.payments.findFirst({ where: eq(payments.id, order!.paymentId) }),
+    ).toMatchObject({ state: 'split' })
     expect(buyerEvents).toContain('payment.changed')
     expect(rivalEvents).not.toContain('order.changed')
     buyer.close()

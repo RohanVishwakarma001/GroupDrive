@@ -8,7 +8,7 @@ import { restoreBackup, runBackup } from '../src/services/backup.ts'
 const [action, key] = process.argv.slice(2)
 if (action !== 'backup' && !(action === 'restore' && key))
   throw new Error('Use "backup", or "restore" with a backup name')
-if (!config.MONGODB_URI) throw new Error('Set MONGODB_URI to the database you want to use')
+if (!config.DATABASE_URL) throw new Error('Set DATABASE_URL to the database you want to use')
 await connectDatabase()
 try {
   console.log(action === 'backup' ? await runBackup() : await restoreBackup(key!))

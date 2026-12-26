@@ -1,12 +1,14 @@
 // Shared middleware and input checks for all routes.
 import { randomUUID } from 'node:crypto'
+import { eq } from 'drizzle-orm'
 import type { CookieOptions, ErrorRequestHandler, RequestHandler, Response } from 'express'
-import mongoose from 'mongoose'
 import { z, ZodError } from 'zod'
 import { config, isProduction } from '../config.ts'
-import { Dealer, type DealerDoc, type UserDoc } from '../models.ts'
+import { databaseError, db } from '../db.ts'
+import { dealers, type Dealer, type User } from '../schema.ts'
 import { userFromAccessToken } from '../services/auth.ts'
 import { AppError, forbidden, unauthorized } from './errors.ts'
+import { recordId } from './ids.ts'
 import { logger } from './logger.ts'
 
 declare global {
@@ -14,15 +16,13 @@ declare global {
   namespace Express {
     interface Request {
       id: string
-      user?: UserDoc
+      user?: User
       sessionId?: string
-      dealer?: DealerDoc
+      dealer?: Dealer
     }
   }
 }
 
-/** Checks for request values. They also stop database operators being passed in as input. */
-export const objectId = z.string().regex(/^[0-9a-f]{24}$/, 'Not a valid ID')
 /** Trimmed text with length limits. */
 export const text = (max: number, min = 1) =>
   z
@@ -31,9 +31,11 @@ export const text = (max: number, min = 1) =>
     .min(min, min > 1 ? `Use at least ${min} characters.` : 'This is required.')
     .max(max, `Use at most ${max} characters.`)
 /** Reads and checks the :id part of an address. */
-export const idParam = (params: unknown) => z.object({ id: objectId }).parse(params).id
+export const idParam = (params: unknown) => z.object({ id: recordId }).parse(params).id
 export const pageQuery = z.object({ page: z.coerce.number().int().min(1).max(10_000).default(1) })
-export const PAGE_SIZE = 25
+const PAGE_SIZE = 25
+/** The part of a list to load for a page number. */
+export const pageOf = (page: number) => ({ limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE })
 
 /** Gives each request an ID, which appears in the logs and in error messages. */
 export const requestId: RequestHandler = (req, res, next) => {
@@ -99,12 +101,12 @@ export const identify: RequestHandler = async (req, _res, next) => {
 }
 /** Allows only the given roles, and loads the dealership for dealers. */
 export const requireRole =
-  (...roles: UserDoc['role'][]): RequestHandler =>
+  (...roles: User['role'][]): RequestHandler =>
   async (req, _res, next) => {
     if (!req.user) throw unauthorized()
     if (!roles.includes(req.user.role)) throw forbidden()
     if (req.user.role === 'dealer') {
-      req.dealer = (await Dealer.findOne({ user: req.user._id })) ?? undefined
+      req.dealer = await db.query.dealers.findFirst({ where: eq(dealers.userId, req.user.id) })
       if (!req.dealer) throw forbidden()
     }
     next()
@@ -127,9 +129,13 @@ export const errorHandler: ErrorRequestHandler = (error, req, res, next) => {
     )
     return send(400, 'invalid_input', 'Please check the highlighted details.', fields)
   }
-  if (error instanceof mongoose.Error.CastError)
+  const refused = databaseError(error)?.code
+  if (refused === '23505') return send(409, 'duplicate', 'That already exists.')
+  // A linked record is missing, or a value has the wrong form or breaks a check
+  if (refused && ['23503', '23514', '22P02', '22003'].includes(refused)) {
+    logger.warn({ err: error, requestId: req.id }, 'The database refused a change')
     return send(400, 'invalid_input', 'Please check the details and try again.')
-  if (error?.code === 11000) return send(409, 'duplicate', 'That already exists.')
+  }
   if (error?.status >= 400 && error?.status < 500)
     return send(
       error.status,

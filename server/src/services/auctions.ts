@@ -1,17 +1,10 @@
 // Dealer quotes and ranking.
-import {
-  quoteTotal,
-  tierFor,
-  validateQuote,
-  type DealRules,
-  type MixEntry,
-  type QuoteLine,
-  type VariantMinimum,
-} from '../../../shared/rules.ts'
-import { transaction } from '../db.ts'
+import { quoteTotal, tierFor, validateQuote, type QuoteLine } from '../../../shared/rules.ts'
+import { and, eq, inArray, sql } from 'drizzle-orm'
+import { db, transaction } from '../db.ts'
 import { AppError, conflict, notFound } from '../lib/errors.ts'
 import { emit } from '../lib/realtime.ts'
-import { Group, Invitation, Quote, QuoteRevision, Variant, type DealerDoc } from '../models.ts'
+import { groups, invitations, quoteRevisions, quotes, variants, type Dealer } from '../schema.ts'
 
 /** What a dealer sends when quoting. */
 export interface QuoteInput {
@@ -22,68 +15,80 @@ export interface QuoteInput {
 }
 
 /** Saves a new quote or improves one. Every version is kept for later checks. */
-export const submitQuote = (dealer: DealerDoc, groupId: string, input: QuoteInput) =>
-  transaction(async (session, after) => {
-    const group = await Group.findById(groupId).session(session)
-    const invited =
-      group && (await Invitation.exists({ group: group._id, dealer: dealer._id }).session(session))
-    if (!group || !invited) throw notFound('Auction')
+export const submitQuote = (dealer: Dealer, groupId: string, input: QuoteInput) =>
+  transaction(async (tx) => {
+    // Locking the group makes a last-second bid and the closing of the auction run one after the other
+    const [found] = await tx.db
+      .select({ group: groups })
+      .from(groups)
+      .innerJoin(
+        invitations,
+        and(eq(invitations.groupId, groups.id), eq(invitations.dealerId, dealer.id)),
+      )
+      .where(eq(groups.id, groupId))
+      .for('update', { of: groups })
+    if (!found) throw notFound('Auction')
+    const { group } = found
     if (dealer.status !== 'verified' || !dealer.vendorApproved)
       throw conflict('Your dealership is not currently approved to quote.')
     if (!['bidding', 'negotiation'].includes(group.state) || group.phaseEndsAt! <= new Date())
       throw conflict('Bidding for this group has closed.', 'bidding_closed')
 
-    const rules = group.rules as DealRules
-    const mix = group.mix.map((m) => ({ variantId: m.variantId!, count: m.count! })) as MixEntry[]
+    const { rules, mix } = group
     const tier = tierFor(group.baseCount, rules.tierSizes)
-    const existing = await Quote.findOne({ group: group._id, dealer: dealer._id }).session(session)
+    const existing = await tx.db.query.quotes.findFirst({
+      where: and(eq(quotes.groupId, group.id), eq(quotes.dealerId, dealer.id)),
+    })
     const finalRound = group.state === 'negotiation'
     if (finalRound && !existing)
       throw conflict('Only dealers who submitted a sealed quote can take part in the final round.')
 
-    const variants = await Variant.find({ _id: { $in: mix.map((m) => m.variantId) } }).session(
-      session,
-    )
+    const chosen = await tx.db.query.variants.findMany({
+      where: inArray(
+        variants.id,
+        mix.map((m) => m.variantId),
+      ),
+    })
     const problems = validateQuote({
       lines: input.lines,
       mix,
       tier,
       tierSizes: rules.tierSizes,
-      minimums: group.toObject().minimums as unknown as VariantMinimum[],
-      listPrices: Object.fromEntries(variants.map((v) => [v.id, v.exShowroomPaise])),
-      previous: finalRound ? (existing!.toObject().lines as unknown as QuoteLine[]) : undefined,
+      minimums: group.minimums,
+      listPrices: Object.fromEntries(chosen.map((v) => [v.id, v.exShowroomPaise])),
+      previous: finalRound ? existing!.lines : undefined,
     })
     if (problems.length) throw new AppError(400, 'invalid_quote', problems.join(' '))
 
     const totalPaise = quoteTotal(input.lines, mix, tier)
     if (finalRound && input.deliveryDays > existing!.deliveryDays)
       throw conflict('Delivery time can only get shorter in the final round.')
-    const quote = existing ?? new Quote({ group: group._id, dealer: dealer._id })
     // Ties go to whoever reached the price first, so the time only changes with the price.
-    if (quote.totalPaise !== totalPaise) quote.pricedAt = new Date()
-    quote.set({ ...input, totalPaise })
-    await quote.save({ session })
-    await QuoteRevision.create(
-      [
-        {
-          quote: quote._id,
-          group: group._id,
-          dealer: dealer._id,
-          round: group.state,
-          copy: { ...input, totalPaise },
-        },
-      ],
-      { session },
-    )
-    // Saving the group makes a last-second bid and the closing of the auction run one after the other.
-    group.version += 1
-    await group.save({ session })
-    after(async () => {
+    const pricedAt = existing?.totalPaise === totalPaise ? existing.pricedAt : new Date()
+    const values = { ...input, totalPaise, pricedAt }
+    const [quote] = await tx.db
+      .insert(quotes)
+      .values({ groupId: group.id, dealerId: dealer.id, ...values })
+      .onConflictDoUpdate({
+        target: [quotes.groupId, quotes.dealerId],
+        set: { ...values, updatedAt: new Date() },
+      })
+      .returning()
+    await tx.db
+      .insert(quoteRevisions)
+      .values({ quoteId: quote!.id, round: group.state, copy: { ...input, totalPaise } })
+    await tx.db
+      .update(groups)
+      .set({ version: sql`${groups.version} + 1` })
+      .where(eq(groups.id, group.id))
+    tx.after(async () => {
       emit('admin', 'ops.changed')
       // Ranks are shared only in the final round. Sealed bids must not be announced.
       if (finalRound)
-        for (const i of await Invitation.find({ group: group._id }))
-          emit(`dealer:${i.dealer}`, 'auction.changed', { id: group.id })
+        for (const i of await db.query.invitations.findMany({
+          where: eq(invitations.groupId, group.id),
+        }))
+          emit(`dealer:${i.dealerId}`, 'auction.changed', { id: group.id })
     })
-    return quote
+    return quote!
   })

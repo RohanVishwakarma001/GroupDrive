@@ -1,10 +1,13 @@
 // Live updates over Socket.IO.
 import type { Server as HttpServer } from 'node:http'
 import { createAdapter } from '@socket.io/redis-adapter'
+import { eq } from 'drizzle-orm'
 import { Server, type Socket } from 'socket.io'
 import { config } from '../config.ts'
+import { db } from '../db.ts'
 import { userFromAccessToken } from '../services/auth.ts'
-import { Dealer } from '../models.ts'
+import { dealers } from '../schema.ts'
+import { isId } from './ids.ts'
 import { logger } from './logger.ts'
 import { openPubSub } from './redis.ts'
 
@@ -28,8 +31,7 @@ export function startRealtime(server: HttpServer): Server {
   })
   io.on('connection', (socket) => {
     socket.on('group:join', (groupId: unknown) => {
-      if (typeof groupId === 'string' && /^[0-9a-f]{24}$/.test(groupId) && socket.rooms.size < 20)
-        void socket.join(`group:${groupId}`)
+      if (isId(groupId) && socket.rooms.size < 20) void socket.join(`group:${groupId}`)
     })
     socket.on('group:leave', (groupId: unknown) => {
       if (typeof groupId === 'string') void socket.leave(`group:${groupId}`)
@@ -49,7 +51,7 @@ async function linkUser(socket: Socket) {
     await socket.join(`user:${user.id}`)
     if (user.role === 'admin' || user.role === 'owner') await socket.join('admin')
     if (user.role === 'dealer') {
-      const dealer = await Dealer.findOne({ user: user._id })
+      const dealer = await db.query.dealers.findFirst({ where: eq(dealers.userId, user.id) })
       if (dealer) await socket.join(`dealer:${dealer.id}`)
     }
   } catch (error) {

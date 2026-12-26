@@ -3,23 +3,34 @@ import { execFile } from 'node:child_process'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
+import { and, eq, like, sql } from 'drizzle-orm'
 import express from 'express'
-import mongoose from 'mongoose'
+import pg from 'pg'
 import sharp from 'sharp'
 import request from 'supertest'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { app } from '../src/app.ts'
-import { transaction } from '../src/db.ts'
+import { db, transaction } from '../src/db.ts'
 import { breaker, ServiceDown } from '../src/lib/breaker.ts'
 import { enqueue, onJob } from '../src/lib/jobs.ts'
 import { p95, saveMetrics, speedReport } from '../src/lib/metrics.ts'
 import { timeLimit } from '../src/lib/timeout.ts'
-import { Group, Job, Metric, Notification, User } from '../src/models.ts'
 import { putFile } from '../src/providers/storage.ts'
+import {
+  audits,
+  groups,
+  jobs,
+  metrics,
+  notifications,
+  otps,
+  sessions,
+  users,
+} from '../src/schema.ts'
 import { startSession } from '../src/services/auth.ts'
 import { backupKeys, restoreBackup, runBackup } from '../src/services/backup.ts'
+import { deleteExpired } from '../src/services/cleanup.ts'
 import { checkSpeed } from '../src/services/monitoring.ts'
-import { notify } from '../src/services/notify.ts'
+import { audit, notify } from '../src/services/notify.ts'
 import {
   client,
   drainJobs,
@@ -46,7 +57,7 @@ describe('Idempotency keys', () => {
     expect(both.map((r) => r.status)).toContain(201)
     const again = await send().expect(201)
     expect(again.headers['idempotency-replayed']).toBe('true')
-    expect(await Group.countDocuments({ car: m.car._id })).toBe(1)
+    expect(await db.$count(groups, eq(groups.carId, m.car.id))).toBe(1)
     await send({ ...body, variantId: m.variants[1]!.id }).expect(422)
     // Another person using the same key never sees the first answer
     const other = await newBuyer()
@@ -57,13 +68,15 @@ describe('Idempotency keys', () => {
     const m = await market()
     const buyer = await newBuyer()
     const id = await filledGroup(m, [await newBuyer()])
-    await User.updateOne({ _id: buyer.user._id }, { $set: { name: '' } })
+    const rename = (name: string) =>
+      db.update(users).set({ name }).where(eq(users.id, buyer.user.id))
+    await rename('')
     const join = () =>
       buyer
         .post(`/groups/${id}/join`, { variantId: m.variants[0]!.id })
         .set('idempotency-key', 'another-key-for-this-test')
     await join().expect(400)
-    await User.updateOne({ _id: buyer.user._id }, { $set: { name: 'Buyer' } })
+    await rename('Buyer')
     await join().expect(200)
   })
 })
@@ -95,7 +108,7 @@ describe('Outages', () => {
     onJob('test-paused', () => Promise.reject(new ServiceDown('test', 5_000)))
     await enqueue('test-paused', 'test-paused')
     await drainJobs()
-    expect(await Job.findOne({ key: 'test-paused' })).toMatchObject({
+    expect(await db.query.jobs.findFirst({ where: eq(jobs.key, 'test-paused') })).toMatchObject({
       state: 'waiting',
       attempts: 0,
     })
@@ -121,9 +134,9 @@ describe('Speed', () => {
   })
   it('sends lists one page at a time', async () => {
     const buyer = await newBuyer()
-    await Notification.insertMany(
+    await db.insert(notifications).values(
       Array.from({ length: 30 }, (_, i) => ({
-        user: buyer.user._id,
+        userId: buyer.user.id,
         title: `Alert ${i}`,
         dedupeKey: `page-${i}`,
       })),
@@ -137,39 +150,35 @@ describe('Speed', () => {
     expect(cars.total).toBeGreaterThan(0)
   })
   it('uses the same number of queries however many cars or people there are', async () => {
-    const queries: string[] = []
-    mongoose.set('debug', (name: string, method: string) => queries.push(`${name}.${method}`))
+    const queries = vi.spyOn(pg.Client.prototype, 'query')
     const count = async (work: () => PromiseLike<unknown>) => {
-      queries.length = 0
+      queries.mockClear()
       await work()
-      return queries.length
+      return queries.mock.calls.length
     }
     try {
       const visitor = await client()
       const carsBefore = await count(() => visitor.get('/cars'))
-      const alert = (ids: UserIds, key: string) => () =>
-        transaction((session, after) => notify({ session, after }, ids, { key, title: 'Hi' }))
-      type UserIds = { toString(): string }[]
-      const people = (await newBuyers(10)).map((b) => b.user._id)
+      expect(carsBefore).toBeGreaterThan(0)
+      const alert = (ids: string[], key: string) => () =>
+        transaction((tx) => notify(tx, ids, { key, title: 'Hi' }))
+      const people = (await newBuyers(10)).map((b) => b.user.id)
       const one = await count(alert(people.slice(0, 1), 'one'))
       const ten = await count(alert(people, 'ten'))
       expect(ten).toBe(one)
-      mongoose.set('debug', false)
       await market()
       await market()
-      mongoose.set('debug', (name: string, method: string) => queries.push(`${name}.${method}`))
       expect(await count(() => visitor.get('/cars'))).toBe(carsBefore)
     } finally {
-      mongoose.set('debug', false)
+      queries.mockRestore()
     }
     // Sending the same alert again adds nothing
     const user = await newBuyer()
     for (let i = 0; i < 2; i++)
-      await transaction((session, after) =>
-        notify({ session, after }, [user.user._id], { key: 'same', title: 'Hi', sms: true }),
-      )
-    expect(await Notification.countDocuments({ dedupeKey: `same:${user.user.id}` })).toBe(1)
-    expect(await Job.countDocuments({ key: { $regex: `same:${user.user.id}$` } })).toBe(2)
+      await transaction((tx) => notify(tx, [user.user.id], { key: 'same', title: 'Hi', sms: true }))
+    const key = `same:${user.user.id}`
+    expect(await db.$count(notifications, eq(notifications.dedupeKey, key))).toBe(1)
+    expect(await db.$count(jobs, like(jobs.key, `%${key}`))).toBe(2)
   })
   it('turns car photos into small WebP files but keeps receipts unchanged', async () => {
     const photo = await sharp({
@@ -212,14 +221,70 @@ describe('Monitoring', () => {
     expect(report.routes.map((r) => r.route)).toContain('GET /api/v1/groups/:id')
     expect(JSON.stringify(report)).not.toContain(id)
     const hour = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000)
-    await Metric.create({ hour, route: 'GET /slow', counts: { 9: 5000 } })
+    const counts = [0, 0, 0, 0, 0, 0, 0, 0, 0, 5000, 0, 0]
+    await db.insert(metrics).values({ hour, route: 'GET /slow', counts })
     await checkSpeed()
     await checkSpeed()
-    expect(await Notification.countDocuments({ user: admin.user._id, title: /slow/ })).toBe(1)
+    const warning = and(
+      eq(notifications.userId, admin.user.id),
+      like(notifications.title, '%slow%'),
+    )
+    expect(await db.$count(notifications, warning)).toBe(1)
     const system = (await admin.get('/admin/system').expect(200)).body
     expect(system.speed.p95Ms).toBeGreaterThan(1000)
     expect(system.cache).toBe('off')
-    await Metric.deleteMany({})
+    await db.delete(metrics)
+  })
+  it('adds up the counts of several servers', async () => {
+    const buyer = await newBuyer()
+    const total = async () =>
+      (await speedReport(new Date(Date.now() - 3_600_000))).routes.find(
+        (r) => r.route === 'GET /api/v1/account',
+      )?.requests
+    await buyer.get('/account').expect(200)
+    await saveMetrics()
+    await buyer.get('/account').expect(200)
+    await buyer.get('/account').expect(200)
+    await saveMetrics()
+    expect(await total()).toBe(3)
+  })
+})
+
+describe('Records', () => {
+  it('never lets the audit log be changed or deleted', async () => {
+    const admin = await newStaff('admin')
+    await audit(admin.user, 'test.action')
+    const refused = { cause: { message: expect.stringContaining('audits') } }
+    await expect(db.update(audits).set({ action: 'edited' })).rejects.toMatchObject(refused)
+    await expect(db.delete(audits)).rejects.toMatchObject(refused)
+  })
+  it('deletes expired records and keeps current ones', async () => {
+    const { user } = await newBuyer()
+    const old = new Date(Date.now() - 40 * 86_400_000)
+    const soon = new Date(Date.now() + 60_000)
+    await db.insert(sessions).values([
+      { userId: user.id, hash: 'old', expiresAt: old },
+      { userId: user.id, hash: 'current', expiresAt: soon },
+    ])
+    await db.insert(otps).values([
+      { phoneHash: 'old', codeHash: 'x', expiresAt: old },
+      { phoneHash: 'current', codeHash: 'x', expiresAt: soon },
+    ])
+    await db.insert(jobs).values([
+      { type: 'test', key: 'old-done', data: {}, state: 'done', doneAt: old },
+      { type: 'test', key: 'old-failed', data: {}, state: 'failed', createdAt: old },
+    ])
+    await deleteExpired()
+    const left = async (query: Promise<{ value: string }[]>) => (await query).map((r) => r.value)
+    const hashes = await left(db.select({ value: sessions.hash }).from(sessions).execute())
+    expect(hashes).toContain('current')
+    expect(hashes).not.toContain('old')
+    expect(await left(db.select({ value: otps.phoneHash }).from(otps).execute())).toEqual([
+      'current',
+    ])
+    const keys = await left(db.select({ value: jobs.key }).from(jobs).execute())
+    expect(keys).toContain('old-failed')
+    expect(keys).not.toContain('old-done')
   })
 })
 
@@ -294,6 +359,13 @@ describe('Rollback', () => {
 
 // Last, because it empties the database
 describe('Backups', () => {
+  const emptyDatabase = async () => {
+    const tables = await db.execute<{ name: string }>(
+      sql`select quote_ident(tablename) as name from pg_tables where schemaname = 'public'`,
+    )
+    const names = tables.rows.map((t) => t.name).join(', ')
+    await db.execute(sql.raw(`truncate ${names} cascade`))
+  }
   it('keeps seven daily and four weekly copies', () => {
     const names = new Set<string>()
     for (let d = 0; d < 100; d++)
@@ -303,16 +375,19 @@ describe('Backups', () => {
   it('restores an exact copy, and only into an empty database', async () => {
     const m = await market()
     const id = await filledGroup(m, await newBuyers(3))
-    const before = (await loadGroup(id)).toObject()
-    const users = await User.countDocuments()
+    const before = await loadGroup(id)
+    const people = await db.$count(users)
+    // Each value kind must survive: lists, JSON, dates and empty values
+    const everyone = await db.query.users.findMany({ orderBy: users.id })
     const key = `backup-test-${process.pid}.bin`
     await runBackup([key])
     await expect(restoreBackup(key)).rejects.toThrow('empty database')
-    for (const model of Object.values(mongoose.models)) await model.collection.deleteMany({})
+    await emptyDatabase()
     await restoreBackup(key)
-    expect((await loadGroup(id)).toObject()).toEqual(before)
-    expect(await User.countDocuments()).toBe(users)
-    for (const model of Object.values(mongoose.models)) await model.collection.deleteMany({})
+    expect(await loadGroup(id)).toEqual(before)
+    expect(await db.$count(users)).toBe(people)
+    expect(await db.query.users.findMany({ orderBy: users.id })).toEqual(everyone)
+    await emptyDatabase()
     await putFile(key, Buffer.alloc(100), '')
     await expect(restoreBackup(key)).rejects.toThrow()
   })

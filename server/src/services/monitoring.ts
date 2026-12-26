@@ -27,10 +27,12 @@ export async function checkSpeed(): Promise<void> {
       body: `${errors} of ${requests} requests failed this hour. Check the server logs.`,
     })
   for (const { kind, title, body } of alerts)
-    await transaction((session, after) =>
-      notifyAdmins(
-        { session, after },
-        { key: `${kind}:${hour.toISOString()}`, title, body, link: '/admin/system' },
-      ),
+    await transaction((tx) =>
+      notifyAdmins(tx, {
+        key: `${kind}:${hour.toISOString()}`,
+        title,
+        body,
+        link: '/admin/system',
+      }),
     )
 }

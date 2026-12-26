@@ -7,11 +7,12 @@ GroupDrive is a group car-buying marketplace for Dehradun. This plan follows the
 | Specification                | Build                                                       | Why                                                                                         |
 | ---------------------------- | ----------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | Next.js                      | React + Vite + React Router                                 | Your later choice. Public pages are not rendered on the server, so search ranking is weaker |
-| Agenda for jobs              | Small job queue in MongoDB                                  | Fewer dependencies; same guarantees (locking, retries, failure list)                        |
+| MongoDB with Mongoose        | PostgreSQL with Drizzle                                     | Your later choice. The database itself now enforces links between records and money rules   |
+| Agenda for jobs              | Small job queue in PostgreSQL                               | Fewer dependencies; same guarantees (locking, retries, failure list)                        |
 | Amazon SES library           | SMTP, which SES supports                                    | Works with any email provider                                                               |
 | Short-lived S3 links         | Files streamed through the API after a permission check     | Links can't be forwarded                                                                    |
 | Separate auctions collection | Auction data lives on the group                             | Always one auction per group                                                                |
-| Separate claims and disputes | One `cases` collection with a type                          | Same admin workflow                                                                         |
+| Separate claims and disputes | One `cases` table with a type                               | Same admin workflow                                                                         |
 | CSRF token                   | SameSite cookies, origin check and a required custom header | Same protection, less to go wrong                                                           |
 
 ## Phases
@@ -47,20 +48,19 @@ Phases 1-10 can be built without any outside account. Phases 11-13 need yours.
 
 ## Deployment (no Docker)
 
-1. **Database:** create a MongoDB Atlas cluster. It must support transactions.
-2. **API:** create a Render Blueprint from `render.yaml`. It sets up the API on Node 24 and a private Redis cache, and asks for the secret settings. It starts with one server; raise `numInstances` to add more. Render's load balancer shares the traffic.
-3. **Website:** Vercel project with the root directory set to `client`. Build `npm run build`; output `dist`. Set `VITE_API_URL` and `VITE_SUPPORT_EMAIL`. `client/vercel.json` handles page addresses and security headers.
-4. **Domains:** use one parent domain, such as `www.example.in` and `api.example.in`, so login cookies work.
-5. **Settings:** copy every value in `server/.env.example`. The API refuses to start in production with test services.
-6. **First account:** run `npm run create-owner --prefix server -- you@example.com "Your Name"` with the production settings, then open the setup link.
-7. **Automatic deployment:** in GitHub, add the secrets `RENDER_API_KEY` and `RENDER_SERVICE_ID`, and the variable `API_ORIGIN`. Each push to `main` then runs every check, deploys the API, and goes back to the previous version if the new one is unhealthy. Until `API_ORIGIN` is set, nothing is deployed.
+1. **API and database:** create a Render Blueprint from `render.yaml`. It sets up the API on Node 24, a private PostgreSQL 18 database and a private Redis cache, and asks for the secret settings. It starts with one server; raise `numInstances` to add more. Render's load balancer shares the traffic.
+2. **Website:** Vercel project with the root directory set to `client`. Build `npm run build`; output `dist`. Set `VITE_API_URL` and `VITE_SUPPORT_EMAIL`. `client/vercel.json` handles page addresses and security headers.
+3. **Domains:** use one parent domain, such as `www.example.in` and `api.example.in`, so login cookies work.
+4. **Settings:** fill in the values that `server/.env.example` describes. `DATABASE_URL` and `REDIS_URL` are set for you. The API refuses to start in production with test services.
+5. **First account:** in the API's Shell on Render, run `npm run create-owner --prefix server -- you@example.com "Your Name"`, then open the setup link.
+6. **Automatic deployment:** in GitHub, add the secrets `RENDER_API_KEY` and `RENDER_SERVICE_ID`, and the variable `API_ORIGIN`. Each push to `main` then runs every check, deploys the API, and goes back to the previous version if the new one is unhealthy. Until `API_ORIGIN` is set, nothing is deployed.
 
-A rollback restores code, not data. Keep database changes compatible with the previous version.
+A rollback restores code, not data. New migrations run when the API starts, before the old version stops. So each one must also work with the previous version: add columns first, and remove old ones in a later release.
 
 ## Backups
 
-- Turn on Atlas backups as the main protection. As a second copy, the API saves an encrypted backup to file storage once a day. It keeps seven daily and four weekly copies.
+- Render's paid databases can be restored to any moment in the last few days (three on its Hobby plan, seven on Pro). As a second copy that you keep for longer, the API saves an encrypted backup to file storage once a day. It keeps seven daily and four weekly copies.
 - **Keep `ENCRYPTION_KEY` somewhere safe outside Render.** Without it, these backups can't be opened.
 - They cover the database only. Turn on S3 versioning to protect uploaded files.
-- To restore, set `MONGODB_URI` to an empty database, then run `npm run restore --prefix server -- backup-day-3.bin`. It refuses to run if the database has data.
-- The whole backup is built in memory, which suits a pilot. Rely on Atlas alone once the database passes a few hundred megabytes.
+- To restore, set `DATABASE_URL` to an empty database, then run `npm run restore --prefix server -- backup-day-3.bin`. It refuses to run if the database has data.
+- The whole backup is built in memory, which suits a pilot. Rely on Render's backups alone once the database passes a few hundred megabytes.

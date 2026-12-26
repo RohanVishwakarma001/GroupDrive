@@ -10,7 +10,7 @@ const schema = z.object({
   WEB_ORIGIN: z.string().default('http://localhost:5173'),
   API_ORIGIN: z.string().default('http://localhost:5000'),
   COOKIE_DOMAIN: optional,
-  MONGODB_URI: optional,
+  DATABASE_URL: optional,
   // Optional. Needed for live updates when running more than one server.
   REDIS_URL: optional,
   JWT_SECRET: z.string().min(32).default('development-only-secret-change-me-please'),
@@ -57,7 +57,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): Config {
   if (c.CASHFREE_ENV === 'production' && c.LIVE_PAYMENTS_APPROVED !== 'yes')
     problems.push('LIVE_PAYMENTS_APPROVED must be "yes" for live payments')
   if (c.NODE_ENV === 'production') {
-    need(true, ['MONGODB_URI'])
+    need(true, ['DATABASE_URL'])
     if (c.PAYMENT_PROVIDER === 'test') problems.push('PAYMENT_PROVIDER must not be "test"')
     if (c.PAYMENT_PROVIDER === 'cashfree' && c.CASHFREE_ENV === 'sandbox')
       problems.push('CASHFREE_ENV must be "production"')

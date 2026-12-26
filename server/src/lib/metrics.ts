@@ -1,7 +1,9 @@
 // Response times. Each server counts requests in memory and adds its counts to the database
 // every minute, so the figures cover all servers.
+import { gte, sql } from 'drizzle-orm'
 import type { RequestHandler } from 'express'
-import { Metric } from '../models.ts'
+import { db } from '../db.ts'
+import { metrics } from '../schema.ts'
 
 /** Upper limits in milliseconds. Requests are counted by range, which keeps storage tiny. */
 const LIMITS = [25, 50, 100, 200, 300, 400, 500, 750, 1000, 2000, 5000, 30_000]
@@ -33,20 +35,24 @@ export async function saveMetrics(): Promise<void> {
   const batch = pending
   pending = new Map()
   const hour = new Date(Math.floor(Date.now() / 3_600_000) * 3_600_000)
-  await Metric.bulkWrite(
-    [...batch].map(([route, { counts, errors }]) => ({
-      updateOne: {
-        filter: { hour, route },
-        update: {
-          $inc: {
-            errorCount: errors,
-            ...Object.fromEntries(counts.flatMap((n, i) => (n ? [[`counts.${i}`, n]] : []))),
-          },
-        },
-        upsert: true,
+  // Always in the same order, so two servers saving together never block each other
+  const rows = [...batch]
+    .sort(([a], [b]) => (a < b ? -1 : 1))
+    .map(([route, { counts, errors }]) => ({ hour, route, counts, errorCount: errors }))
+  await db
+    .insert(metrics)
+    .values(rows)
+    .onConflictDoUpdate({
+      target: [metrics.hour, metrics.route],
+      set: {
+        errorCount: sql`${metrics.errorCount} + excluded.error_count`,
+        // Adds the two lists together, position by position
+        counts: sql`(
+          select array_agg(coalesce(a, 0) + coalesce(b, 0) order by position)
+          from unnest(${metrics.counts}, excluded.counts) with ordinality as pair (a, b, position)
+        )`,
       },
-    })),
-  )
+    })
 }
 
 /** The time that 95% of requests stayed within, estimated inside the matching range. */
@@ -67,14 +73,13 @@ export function p95(counts: number[]): number {
 
 /** Totals since a time, overall and for each route, slowest first. */
 export async function speedReport(since: Date) {
-  const rows = await Metric.find({ hour: { $gte: since } }).lean()
+  const rows = await db.select().from(metrics).where(gte(metrics.hour, since))
   const routes = new Map<string, { counts: number[]; errors: number }>()
   const all = { counts: LIMITS.map(() => 0), errors: 0 }
   for (const row of rows) {
     const route = routes.get(row.route) ?? { counts: LIMITS.map(() => 0), errors: 0 }
     for (const entry of [route, all]) {
-      for (const [i, n] of Object.entries((row.counts ?? {}) as Record<string, number>))
-        entry.counts[Number(i)]! += n
+      for (const [i, n] of row.counts.entries()) entry.counts[i]! += n
       entry.errors += row.errorCount
     }
     routes.set(row.route, route)

@@ -1,8 +1,9 @@
-// Background jobs kept in MongoDB, so a restart never loses one.
-import type { ClientSession } from 'mongoose'
+// Background jobs kept in PostgreSQL, so a restart never loses one.
+import { and, eq, isNull, lte, or, sql } from 'drizzle-orm'
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core'
 import { ServiceDown } from './breaker.ts'
-import { isDuplicate } from '../db.ts'
-import { Job } from '../models.ts'
+import { databaseError, db, type Db } from '../db.ts'
+import { jobs } from '../schema.ts'
 import { emit } from './realtime.ts'
 import { logger } from './logger.ts'
 
@@ -26,61 +27,69 @@ export class RetryLater extends Error {
   }
 }
 
-/** Saves a job. The key makes it safe to call twice; pass the session to tie it to a transaction. */
-export async function enqueue(
+/** Saves a job. The key makes it safe to call twice; pass a transaction to save both together. */
+export const enqueue = (
   type: string,
   key: string,
   data: Record<string, string> = {},
-  options: { session?: ClientSession; runAt?: Date } = {},
-) {
-  try {
-    await Job.updateOne(
-      { key },
-      { $setOnInsert: { type, key, data, runAt: options.runAt ?? new Date() } },
-      { upsert: true, session: options.session },
-    )
-  } catch (error) {
-    if (options.session || !isDuplicate(error)) throw error
-  }
-}
+  on: Db = db,
+) => enqueueMany(type, [{ key, data }], on)
 
-/** Saves several jobs of one type in one request. Must run inside a transaction. */
+/** Saves several jobs of one type in one request. */
 export async function enqueueMany(
   type: string,
-  jobs: { key: string; data: Record<string, string> }[],
-  session: ClientSession,
+  list: { key: string; data: Record<string, string> }[],
+  on: Db = db,
 ) {
-  if (!jobs.length) return
-  await Job.bulkWrite(
-    jobs.map(({ key, data }) => ({
-      updateOne: {
-        filter: { key },
-        update: { $setOnInsert: { type, key, data, runAt: new Date() } },
-        upsert: true,
-      },
-    })),
-    { session },
-  )
+  if (!list.length) return
+  await on
+    .insert(jobs)
+    .values(list.map((job) => ({ type, ...job })))
+    .onConflictDoNothing()
 }
+
+/** Takes one due job. "Skip locked" lets several servers take different jobs at the same moment. */
+async function takeNext() {
+  const due = db
+    .select({ id: jobs.id })
+    .from(jobs)
+    .where(
+      and(
+        eq(jobs.state, 'waiting'),
+        lte(jobs.runAt, sql`now()`),
+        or(isNull(jobs.lockedUntil), lte(jobs.lockedUntil, sql`now()`)),
+      ),
+    )
+    .orderBy(jobs.runAt)
+    .limit(1)
+    .for('update', { skipLocked: true })
+  const [job] = await db
+    .update(jobs)
+    .set({ lockedUntil: later(LOCK_MS), attempts: sql`${jobs.attempts} + 1` })
+    .where(eq(jobs.id, sql`(${due})`))
+    .returning()
+  return job
+}
+/** A time from now, by the database's clock. */
+const later = (ms: number) => sql`now() + ${ms} * interval '1 millisecond'`
 
 /** Runs one due job. Returns false when nothing is due. */
 async function runNext(): Promise<boolean> {
-  const now = new Date()
-  const job = await Job.findOneAndUpdate(
-    { state: 'waiting', runAt: { $lte: now }, lockedUntil: { $lte: now } },
-    { $set: { lockedUntil: new Date(now.getTime() + LOCK_MS) }, $inc: { attempts: 1 } },
-    { sort: { runAt: 1 }, returnDocument: 'after' },
-  )
+  const job = await takeNext()
   if (!job) return false
+  const update = (values: PgUpdateSetSource<typeof jobs>) =>
+    db.update(jobs).set(values).where(eq(jobs.id, job.id))
   try {
     const handler = handlers.get(job.type)
     if (!handler) throw new Error(`No handler for job type ${job.type}`)
-    await handler(job.data as Record<string, string>)
-    await Job.updateOne(
-      { _id: job._id },
-      { $set: { state: 'done', doneAt: new Date() }, $unset: { lastError: 1 } },
-    )
+    await handler(job.data)
+    await update({ state: 'done', doneAt: new Date(), lastError: null })
   } catch (error) {
+    // Admins see this text, so it must not contain the values from a failed query
+    const lastError = (databaseError(error)?.message ?? String((error as Error).message)).slice(
+      0,
+      500,
+    )
     // A paused service is not the job's fault, so it does not use up an attempt
     const waitMs =
       error instanceof RetryLater
@@ -89,36 +98,25 @@ async function runNext(): Promise<boolean> {
           ? error.retryInMs + 1_000
           : null
     if (waitMs !== null) {
-      await Job.updateOne(
-        { _id: job._id },
-        {
-          $set: {
-            runAt: new Date(Date.now() + waitMs),
-            lockedUntil: new Date(0),
-            lastError: (error as Error).message,
-          },
-          $inc: { attempts: -1 },
-        },
-      )
+      await update({
+        runAt: later(waitMs),
+        lockedUntil: null,
+        lastError,
+        attempts: sql`${jobs.attempts} - 1`,
+      })
       return true
     }
     const failed = job.attempts >= MAX_ATTEMPTS
-    const wait = Math.min(2 ** job.attempts * 5_000, 60 * 60_000)
     logger.error(
       { err: error, job: job.type, key: job.key, attempts: job.attempts },
       failed ? 'Job failed permanently' : 'Job failed; will retry',
     )
-    await Job.updateOne(
-      { _id: job._id },
-      {
-        $set: {
-          state: failed ? 'failed' : 'waiting',
-          runAt: new Date(Date.now() + wait),
-          lockedUntil: new Date(0),
-          lastError: String((error as Error).message).slice(0, 500),
-        },
-      },
-    )
+    await update({
+      state: failed ? 'failed' : 'waiting',
+      runAt: later(Math.min(2 ** job.attempts * 5_000, 60 * 60_000)),
+      lockedUntil: null,
+      lastError,
+    })
     if (failed) emit('admin', 'ops.changed')
   }
   return true
@@ -135,11 +133,13 @@ export function drainJobs(): Promise<void> {
 }
 
 /** Lets an admin run a failed job again. */
-export async function retryJob(id: string) {
-  return Job.findOneAndUpdate(
-    { _id: id, state: 'failed' },
-    { $set: { state: 'waiting', attempts: 0, runAt: new Date(), lockedUntil: new Date(0) } },
-  )
+export async function retryJob(id: string): Promise<boolean> {
+  const updated = await db
+    .update(jobs)
+    .set({ state: 'waiting', attempts: 0, runAt: sql`now()`, lockedUntil: null })
+    .where(and(eq(jobs.id, id), eq(jobs.state, 'failed')))
+    .returning({ id: jobs.id })
+  return updated.length > 0
 }
 
 /** Repeats work on a timer without overlapping itself. Returns a stop function that waits for it to finish. */

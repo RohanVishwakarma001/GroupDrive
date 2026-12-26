@@ -1,12 +1,13 @@
 // Builds the Express app. The order of the middleware below matters for security.
 import compression from 'compression'
 import cookieParser from 'cookie-parser'
+import { and, eq } from 'drizzle-orm'
 import express, { Router } from 'express'
 import helmet from 'helmet'
-import mongoose from 'mongoose'
 import { constants } from 'node:zlib'
 import { z } from 'zod'
 import { config, isProduction } from './config.ts'
+import { databaseReady, db } from './db.ts'
 import { clearCacheOnChange } from './lib/cache.ts'
 import { conflict, notFound } from './lib/errors.ts'
 import {
@@ -22,8 +23,8 @@ import { drainJobs } from './lib/jobs.ts'
 import { logger } from './lib/logger.ts'
 import { measure } from './lib/metrics.ts'
 import { timeLimit } from './lib/timeout.ts'
-import { Payment } from './models.ts'
-import { payments, signedTestWebhook } from './providers/payments.ts'
+import { payments as gateway, signedTestWebhook } from './providers/payments.ts'
+import { payments } from './schema.ts'
 import { limit } from './services/auth.ts'
 import { receiveWebhook } from './services/payments.ts'
 import { accountRouter } from './routes/account.ts'
@@ -59,8 +60,8 @@ app.use((req, res, next) => {
 })
 
 // For the hosting service: is the API ready for visitors?
-app.get('/api/health', (_req, res) => {
-  const ready = mongoose.connection.readyState === 1
+app.get('/api/health', async (_req, res) => {
+  const ready = await databaseReady()
   res.status(ready ? 200 : 503).json({
     status: ready ? 'ok' : 'starting',
     version: config.RENDER_GIT_COMMIT ?? 'local',
@@ -76,7 +77,7 @@ api.post(
   '/webhooks/payments',
   express.raw({ type: () => true, limit: '200kb' }),
   async (req, res) => {
-    const event = Buffer.isBuffer(req.body) ? payments.readWebhook(req.body, req.headers) : null
+    const event = Buffer.isBuffer(req.body) ? gateway.readWebhook(req.body, req.headers) : null
     if (!event)
       return void res
         .status(401)
@@ -109,14 +110,16 @@ if (config.PAYMENT_PROVIDER === 'test' && !isProduction) {
   /** The local test payment page. It sends a signed message through the real webhook route. */
   api.post('/test-payments/:orderId', requireRole('buyer'), async (req, res) => {
     const { success } = z.object({ success: z.boolean() }).parse(req.body)
-    const payment = await Payment.findOne({
-      orderId: String(req.params.orderId),
-      buyer: req.user!._id,
+    const payment = await db.query.payments.findFirst({
+      where: and(
+        eq(payments.orderId, String(req.params.orderId)),
+        eq(payments.buyerId, req.user!.id),
+      ),
     })
     if (!payment) throw notFound('Payment')
     if (payment.state !== 'created') throw conflict('This test payment is already finished.')
     const message = signedTestWebhook(payment.orderId, payment.amountPaise, success)
-    const event = payments.readWebhook(message.body, message.headers)
+    const event = gateway.readWebhook(message.body, message.headers)
     if (!event) throw new Error('Test webhook could not be read')
     await receiveWebhook(event)
     await drainJobs()
