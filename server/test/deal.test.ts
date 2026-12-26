@@ -1,7 +1,9 @@
 // Runs whole deals through the real API, including the ways they can go wrong.
+import { and, eq, inArray, ne, sum } from 'drizzle-orm'
 import { describe, expect, it } from 'vitest'
-import { Case, Ledger, Member, Order, Payment, Quote, User } from '../src/models.ts'
+import { db } from '../src/db.ts'
 import { testSplits } from '../src/providers/payments.ts'
+import { cases, ledger, members, orders, payments, quotes, users } from '../src/schema.ts'
 import { reconcile } from '../src/services/payments.ts'
 import { sweepOrders } from '../src/services/orders.ts'
 import {
@@ -22,6 +24,11 @@ import {
 } from './helpers.ts'
 
 useDatabase()
+
+/** How many of a group's tokens have been refunded. */
+const refundedIn = (groupId: string) =>
+  db.$count(payments, and(eq(payments.groupId, groupId), eq(payments.state, 'refunded')))
+const loadPayment = (id: string) => db.query.payments.findFirst({ where: eq(payments.id, id) })
 
 describe('a complete deal', () => {
   it('runs from joining to review with 10 buyers and 3 dealers', async () => {
@@ -58,8 +65,8 @@ describe('a complete deal', () => {
     await advance(id)
     group = await loadGroup(id)
     expect(group.state).toBe('confirmation')
-    const winner = await Quote.findById(group.winningQuote)
-    expect(String(winner!.dealer)).toBe(d1!.dealer.id)
+    const winner = await db.query.quotes.findFirst({ where: eq(quotes.id, group.winningQuoteId!) })
+    expect(winner!.dealerId).toBe(d1!.dealer.id)
 
     // Confirmation: one opts out (within the limit), one stays silent
     const offer = await buyers[0]!.get(`/groups/${id}`)
@@ -71,18 +78,18 @@ describe('a complete deal', () => {
     await advance(id)
     await drainJobs()
     expect(await stateOf(id)).toBe('booking')
-    expect(await Payment.countDocuments({ group: id, state: 'refunded' })).toBe(2)
+    expect(await refundedIn(id)).toBe(2)
 
     // Booking, delivery, review
-    const orders = await Order.find({ group: id })
-    expect(orders).toHaveLength(8)
-    expect(orders[0]!.price).toMatchObject({
+    const booked = await db.query.orders.findMany({ where: eq(orders.groupId, id) })
+    expect(booked).toHaveLength(8)
+    expect(booked.find((o) => o.variantId === m.variants[0]!.id)!.price).toMatchObject({
       exShowroomPaise: 100_000_000,
       discountPaise: 1_400_000,
       totalPaise: 110_600_000,
     })
-    for (const order of orders) {
-      const buyer = buyers.find((b) => b.user.id === String(order.buyer))!
+    for (const order of booked) {
+      const buyer = buyers.find((b) => b.user.id === order.buyerId)!
       await d1!
         .post(`/dealer/orders/${order.id}/receipt`, { fileId: await receiptFile(d1!.user) })
         .expect(200)
@@ -101,18 +108,45 @@ describe('a complete deal', () => {
     const splits = testSplits.filter((s) => s.vendorId === d1!.dealer.vendorId)
     expect(splits).toHaveLength(8)
     expect(splits.every((s) => s.amountPaise === 146_000)).toBe(true)
-    const payments = await Payment.find({ group: id })
-    const totals = await Ledger.aggregate([
-      { $match: { payment: { $in: payments.map((p) => p._id) } } },
-      { $group: { _id: '$account', total: { $sum: '$amountPaise' } } },
-    ])
-    expect(Object.fromEntries(totals.map((t) => [t._id, t.total]))).toEqual({
+    const totals = await db
+      .select({ account: ledger.account, total: sum(ledger.amountPaise).mapWith(Number) })
+      .from(ledger)
+      .innerJoin(payments, eq(payments.id, ledger.paymentId))
+      .where(eq(payments.groupId, id))
+      .groupBy(ledger.account)
+    expect(Object.fromEntries(totals.map((t) => [t.account, t.total]))).toEqual({
       held: 0,
       buyer: -8 * 500_000,
       groupdrive: 8 * 354_000,
       dealer: 8 * 146_000,
     })
     expect((await reconcile()).problems).toBe(0)
+  })
+  it('completes the group when the last orders finish at the same moment', async () => {
+    const m = await market({ minBuyers: 3, maxBuyers: 3, tierSizes: [3] }, 1)
+    const buyers = await newBuyers(3)
+    const id = await toBidding(m, buyers)
+    const dealer = m.dealers[0]!
+    await dealer.put(`/dealer/auctions/${id}/quote`, quoteBody(m, 0, [3])).expect(200)
+    await advance(id)
+    for (const b of buyers)
+      await b.post(`/groups/${id}/confirm`, { terms: true, shareContact: true }).expect(200)
+    const booked = await db.query.orders.findMany({ where: eq(orders.groupId, id) })
+    const buyerOf = (order: (typeof booked)[number]) =>
+      buyers.find((b) => b.user.id === order.buyerId)!
+    for (const order of booked) {
+      await dealer
+        .post(`/dealer/orders/${order.id}/receipt`, { fileId: await receiptFile(dealer.user) })
+        .expect(200)
+      await buyerOf(order).post(`/orders/${order.id}/receipt`, { correct: true }).expect(200)
+      for (const step of ['invoiced', 'registered', 'delivered'])
+        await dealer.patch(`/dealer/orders/${order.id}`, { step }).expect(200)
+    }
+    const answers = await Promise.all(
+      booked.map((o) => buyerOf(o).post(`/orders/${o.id}/delivered`)),
+    )
+    expect(answers.map((a) => a.status)).toEqual([200, 200, 200])
+    expect(await stateOf(id)).toBe('completed')
   })
 })
 
@@ -127,14 +161,12 @@ describe('when things go wrong', () => {
     await advance(id)
     await drainJobs()
     expect(await stateOf(id)).toBe('failed')
-    expect(await Payment.countDocuments({ group: id, state: 'refunded' })).toBe(6)
+    expect(await refundedIn(id)).toBe(6)
+    const ids = buyers.map((b) => b.user.id)
     expect(
-      await User.countDocuments({
-        _id: { $in: buyers.map((b) => b.user._id) },
-        activeReservations: { $ne: 0 },
-      }),
+      await db.$count(users, and(inArray(users.id, ids), ne(users.activeReservations, 0))),
     ).toBe(0)
-    expect(await Member.countDocuments({ group: id, holdsToken: true })).toBe(0)
+    expect(await db.$count(members, and(eq(members.groupId, id), members.holdsToken))).toBe(0)
   })
   it('starts bidding as soon as an extended group reaches the minimum', async () => {
     const m = await market()
@@ -180,7 +212,7 @@ describe('when things go wrong', () => {
     await m.dealers[0]!.post(`/dealer/auctions/${id}/decision`, { honour: false }).expect(200)
     await drainJobs()
     expect(await stateOf(id)).toBe('failed')
-    expect(await Payment.countDocuments({ group: id, state: 'refunded' })).toBe(6)
+    expect(await refundedIn(id)).toBe(6)
   })
   it('handles backing out, claims and overdue bookings', async () => {
     const m = await market({ minBuyers: 3, maxBuyers: 3, tierSizes: [3] })
@@ -193,14 +225,16 @@ describe('when things go wrong', () => {
       await b.post(`/groups/${id}/confirm`, { terms: true, shareContact: true }).expect(200)
     expect(await stateOf(id)).toBe('booking') // Everyone answered, so no waiting
     const orderOf = async (i: number) =>
-      (await Order.findOne({ group: id, buyer: buyers[i]!.user._id }))!
+      (await db.query.orders.findFirst({
+        where: and(eq(orders.groupId, id), eq(orders.buyerId, buyers[i]!.user.id)),
+      }))!
 
     // 1. Backs out: forfeited with the same split
     await buyers[0]!
       .post(`/orders/${(await orderOf(0)).id}/back-out`, { understand: true })
       .expect(200)
     await drainJobs()
-    expect(await Payment.findById((await orderOf(0)).payment)).toMatchObject({
+    expect(await loadPayment((await orderOf(0)).paymentId)).toMatchObject({
       state: 'split',
       splitReason: 'forfeit',
     })
@@ -222,7 +256,7 @@ describe('when things go wrong', () => {
       .expect(200)
     await buyers[1]!.post(`/orders/${second.id}/back-out`, { understand: true }).expect(409)
     const admin = await newStaff('admin')
-    const claim = await Case.findOne({ order: second._id })
+    const claim = await db.query.cases.findFirst({ where: eq(cases.orderId, second.id) })
     await admin
       .post(`/admin/cases/${claim!.id}/resolve`, { action: 'refund', note: 'Letter checked' })
       .expect(400)
@@ -234,14 +268,17 @@ describe('when things go wrong', () => {
       })
       .expect(200)
     await drainJobs()
-    expect((await Payment.findById(second.payment))!.state).toBe('refunded')
+    expect((await loadPayment(second.paymentId))!.state).toBe('refunded')
 
     // 3. Dealer misses the booking date: a case opens once, and nothing is refunded automatically
     const third = await orderOf(2)
-    await Order.updateOne({ _id: third._id }, { $set: { bookBy: new Date(0) } })
+    await db
+      .update(orders)
+      .set({ bookBy: new Date(0) })
+      .where(eq(orders.id, third.id))
     await sweepOrders()
     await sweepOrders()
-    expect(await Case.countDocuments({ order: third._id })).toBe(1)
-    expect((await Payment.findById(third.payment))!.state).toBe('paid')
+    expect(await db.$count(cases, eq(cases.orderId, third.id))).toBe(1)
+    expect((await loadPayment(third.paymentId))!.state).toBe('paid')
   })
 })

@@ -1,12 +1,13 @@
 // Login, logout, account setup and the buyer's own profile.
+import { and, eq, inArray, ne, notInArray } from 'drizzle-orm'
 import { Router } from 'express'
 import { toDataURL } from 'qrcode'
 import { z } from 'zod'
-import { transaction } from '../db.ts'
+import { db, transaction } from '../db.ts'
 import { conflict, unauthorized } from '../lib/errors.ts'
 import { clearLogin, requireRole, setLogin, text } from '../lib/http.ts'
 import { disconnectUser } from '../lib/realtime.ts'
-import { Case, Interest, Member, Notification, Order, User, type UserDoc } from '../models.ts'
+import { cases, interests, members, notifications, orders, users, type User } from '../schema.ts'
 import {
   beginSetup,
   endAllSessions,
@@ -33,7 +34,7 @@ const password = z.string().min(12, 'Use at least 12 characters.').max(200)
 const ip = (req: { ip?: string }) => req.ip ?? 'unknown'
 
 /** The user details that are safe to send to the browser. */
-export const publicUser = (user: UserDoc) => ({
+export const publicUser = (user: User) => ({
   id: user.id,
   role: user.role,
   name: user.name,
@@ -77,10 +78,12 @@ authRouter.post('/staff/login', async (req, res) => {
 authRouter.post('/staff/forgot', async (req, res) => {
   const body = z.object({ email }).parse(req.body)
   await limit(`forgot:${ip(req)}`, 10, 3600)
-  const user = await User.findOne({
-    email: body.email,
-    role: { $ne: 'buyer' },
-    status: { $in: ['active', 'invited'] },
+  const user = await db.query.users.findFirst({
+    where: and(
+      eq(users.email, body.email),
+      ne(users.role, 'buyer'),
+      inArray(users.status, ['active', 'invited']),
+    ),
   })
   if (user) await sendSetupLink(user, 'reset')
   res.json({ ok: true }) // The same answer either way, so emails can't be discovered.
@@ -146,61 +149,71 @@ authRouter.patch('/me', requireRole('buyer'), async (req, res) => {
     })
     .parse(req.body)
   const user = req.user!
-  if (body.email && (await User.exists({ email: body.email, _id: { $ne: user._id } })))
+  if (
+    body.email &&
+    (await db.$count(users, and(eq(users.email, body.email), ne(users.id, user.id))))
+  )
     throw conflict('That email address is already in use.')
-  user.set({
-    name: body.name,
-    email: body.email || undefined,
-    city: body.city,
-    adultConfirmedAt: user.adultConfirmedAt ?? new Date(),
-    termsAcceptedAt: user.termsAcceptedAt ?? new Date(),
-  })
-  await user.save()
-  res.json({ user: publicUser(user) })
+  const [updated] = await db
+    .update(users)
+    .set({
+      name: body.name,
+      email: body.email || null,
+      city: body.city,
+      adultConfirmedAt: user.adultConfirmedAt ?? new Date(),
+      termsAcceptedAt: user.termsAcceptedAt ?? new Date(),
+    })
+    .where(eq(users.id, user.id))
+    .returning()
+  res.json({ user: publicUser(updated!) })
 })
 /** Gives buyers a copy of their data. */
 authRouter.get('/me/export', requireRole('buyer'), async (req, res) => {
-  const buyer = req.user!._id
-  const [memberships, orders, interests, cases] = await Promise.all([
-    Member.find({ buyer }).lean(),
-    Order.find({ buyer }).lean(),
-    Interest.find({ buyer }).lean(),
-    Case.find({ openedBy: buyer }).lean(),
+  const { id } = req.user!
+  const [memberships, ownOrders, ownInterests, ownCases] = await Promise.all([
+    db.query.members.findMany({ where: eq(members.buyerId, id) }),
+    db.query.orders.findMany({ where: eq(orders.buyerId, id) }),
+    db.query.interests.findMany({ where: eq(interests.buyerId, id) }),
+    db.query.cases.findMany({ where: eq(cases.openedById, id) }),
   ])
   res.setHeader('content-disposition', 'attachment; filename="groupdrive-my-data.json"')
-  res.json({ profile: publicUser(req.user!), memberships, orders, interests, cases })
+  res.json({
+    profile: publicUser(req.user!),
+    memberships,
+    orders: ownOrders,
+    interests: ownInterests,
+    cases: ownCases,
+  })
 })
 /** Erases the buyer's personal details. Refused while they are in a group or a token is held. */
 authRouter.delete('/me', requireRole('buyer'), async (req, res) => {
   const user = req.user!
-  await transaction(async (session) => {
-    if (
-      await Member.exists({
-        buyer: user._id,
-        state: { $in: ['waitlisted', 'reserved', 'paid'] },
-      }).session(session)
-    )
+  await transaction(async (tx) => {
+    // Joining a group also locks the buyer, so neither can slip in between these checks
+    await tx.db.select({ id: users.id }).from(users).where(eq(users.id, user.id)).for('update')
+    const places = await tx.db.query.members.findMany({ where: eq(members.buyerId, user.id) })
+    if (places.some((m) => ['waitlisted', 'reserved', 'paid'].includes(m.state)))
       throw conflict('Leave your groups before deleting your account.')
-    if (await Member.exists({ buyer: user._id, holdsToken: true }).session(session))
+    if (places.some((m) => m.holdsToken))
       throw conflict(
         'You have a token being held. You can delete your account once it is refunded or released.',
       )
     if (
-      await Order.exists({ buyer: user._id, step: { $nin: ['completed', 'cancelled'] } }).session(
-        session,
+      await tx.db.$count(
+        orders,
+        and(eq(orders.buyerId, user.id), notInArray(orders.step, ['completed', 'cancelled'])),
       )
     )
       throw conflict('You have an active order. You can delete your account once it is finished.')
     // Payment and order records are kept without personal details.
-    await User.updateOne(
-      { _id: user._id },
-      { $set: { status: 'deleted', name: 'Deleted user' }, $unset: { phone: 1, email: 1 } },
-      { session },
-    )
-    await Interest.deleteMany({ buyer: user._id }, { session })
-    await Notification.deleteMany({ user: user._id }, { session })
+    await tx.db
+      .update(users)
+      .set({ status: 'deleted', name: 'Deleted user', phone: null, email: null })
+      .where(eq(users.id, user.id))
+    await tx.db.delete(interests).where(eq(interests.buyerId, user.id))
+    await tx.db.delete(notifications).where(eq(notifications.userId, user.id))
   })
-  await endAllSessions(user._id)
+  await endAllSessions(user.id)
   disconnectUser(user.id)
   clearLogin(res)
   res.json({ ok: true })

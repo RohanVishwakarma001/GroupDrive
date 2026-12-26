@@ -10,12 +10,13 @@ import { startRealtime } from './lib/realtime.ts'
 import { closeRedis } from './lib/redis.ts'
 import { checkSpeed } from './services/monitoring.ts'
 import './services/backup.ts' // Registers the backup job
+import { deleteExpired } from './services/cleanup.ts'
 import { sweepGroups } from './services/groups.ts'
 import { sweepOrders } from './services/orders.ts'
 import { stopTracing } from './tracing.ts'
 
 await connectDatabase()
-if (config.NODE_ENV === 'development' && !config.MONGODB_URI)
+if (config.NODE_ENV === 'development' && !config.DATABASE_URL)
   await (await import('./seed.ts')).seedIfEmpty()
 
 const server = createServer(app)
@@ -35,11 +36,12 @@ const stopTimers = [
   every(60_000, sweepOrders),
   every(60_000, saveMetrics),
   every(5 * 60_000, checkSpeed),
+  every(15 * 60_000, deleteExpired),
   // The dated key means each runs once a day, even after restarts or on several servers.
   every(10 * 60_000, async () => {
     const today = new Date().toISOString().slice(0, 10)
     await enqueue('reconcile', `reconcile:${today}`)
-    if (config.MONGODB_URI) await enqueue('backup', `backup:${today}`)
+    if (config.DATABASE_URL) await enqueue('backup', `backup:${today}`)
   }),
 ]
 server.listen(config.PORT, () => logger.info(`API running at http://localhost:${config.PORT}`))

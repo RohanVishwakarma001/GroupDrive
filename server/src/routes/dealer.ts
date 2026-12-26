@@ -1,43 +1,41 @@
 // The dealer area. Every query is limited to the logged-in dealer.
+import { and, asc, count, desc, eq, gt, inArray, sql } from 'drizzle-orm'
 import { Router } from 'express'
 import { z } from 'zod'
-import {
-  rankQuotes,
-  tierFor,
-  type DealRules,
-  type GroupState,
-  type QuoteLine,
-} from '../../../shared/rules.ts'
+import { rankQuotes, tierFor, type GroupState } from '../../../shared/rules.ts'
+import { db } from '../db.ts'
 import { badRequest, conflict, notFound } from '../lib/errors.ts'
-import { idParam, objectId, PAGE_SIZE, pageQuery, requireRole, text } from '../lib/http.ts'
+import { idParam, pageOf, pageQuery, requireRole, text } from '../lib/http.ts'
+import { recordId } from '../lib/ids.ts'
 import { emit } from '../lib/realtime.ts'
 import {
-  Agreement,
-  Brand,
-  Car,
-  DealerDocument,
-  File,
-  Group,
-  Interest,
-  Inventory,
-  Invitation,
-  Member,
-  Order,
-  Payment,
-  Quote,
-  Variant,
-  type DealerDoc,
-} from '../models.ts'
+  agreements,
+  brands,
+  cars,
+  dealerBrands,
+  dealerDocuments,
+  dealers,
+  groups,
+  interests,
+  inventory,
+  invitations,
+  members,
+  orders,
+  payments,
+  quotes,
+  variants,
+  type Dealer,
+} from '../schema.ts'
 import { submitQuote } from '../services/auctions.ts'
 import { dealerDecision } from '../services/groups.ts'
 import { updateOrder, uploadReceipt } from '../services/orders.ts'
-import { orderView } from './account.ts'
+import { carLabel, isOwnFile, orderView } from './account.ts'
 
 export const dealerRouter = Router()
 dealerRouter.use(requireRole('dealer'))
 const paise = z.number().int().min(0).max(10_000_000_000)
 /** Dealers can open an auction from bidding onwards. */
-const VISIBLE = [
+const VISIBLE: GroupState[] = [
   'bidding',
   'negotiation',
   'confirmation',
@@ -49,39 +47,41 @@ const VISIBLE = [
   'cancelled',
 ]
 
-/** Looks up car names for a list of IDs. */
-const carNames = async (ids: unknown[]) => {
-  const cars = (await Car.find({ _id: { $in: ids as string[] } })
-    .populate('brand')
-    .lean()) as any[]
-  return (id: unknown) => {
-    const car = cars.find((c) => String(c._id) === String(id))
-    return car ? `${car.brand.name} ${car.name}` : 'Car'
-  }
-}
+/** Loads each row's car and brand, for its full name. */
+const withCar = { car: { with: { brand: true } } } as const
+/** The brands a dealer sells. Can be used inside another query. */
+const brandsOf = (dealer: Dealer) =>
+  db
+    .select({ id: dealerBrands.brandId })
+    .from(dealerBrands)
+    .where(eq(dealerBrands.dealerId, dealer.id))
 
 /**
  * Loads auctions together, keeping the order of the IDs. Contains only this dealer's own quote and
  * rank. Nothing here reveals other dealers, their prices or how many have bid.
  */
-async function auctionSummaries(dealer: DealerDoc, groupIds: unknown[]) {
-  const [groups, quotes] = await Promise.all([
-    Group.find({
-      _id: { $in: groupIds as string[] },
-      state: { $in: VISIBLE as GroupState[] },
-      baseCount: { $gt: 0 },
+async function auctionSummaries(dealer: Dealer, groupIds: string[]) {
+  const [visible, bids] = await Promise.all([
+    db.query.groups.findMany({
+      where: and(
+        inArray(groups.id, groupIds),
+        inArray(groups.state, VISIBLE),
+        gt(groups.baseCount, 0),
+      ),
+      with: withCar,
     }),
-    Quote.find({ group: { $in: groupIds as string[] } }),
+    db.query.quotes.findMany({ where: inArray(quotes.groupId, groupIds) }),
   ])
-  const groupOf = new Map(groups.map((g) => [g.id as string, g]))
-  const quotesOf = Map.groupBy(quotes, (q) => String(q.group))
+  const groupOf = new Map(visible.map((g) => [g.id, g]))
+  const quotesOf = Map.groupBy(bids, (q) => q.groupId)
   return groupIds.flatMap((id) => {
-    const group = groupOf.get(String(id))
+    const group = groupOf.get(id)
     if (!group) return []
-    const all = quotesOf.get(group.id) ?? []
-    const quote = all.find((q) => String(q.dealer) === dealer.id) ?? null
+    const all = quotesOf.get(id) ?? []
+    const quote = all.find((q) => q.dealerId === dealer.id) ?? null
     const summary = {
-      id: group.id as string,
+      id: group.id,
+      carName: carLabel(group.car),
       state: group.state,
       phaseEndsAt: group.phaseEndsAt,
       buyers: group.baseCount,
@@ -98,32 +98,53 @@ async function auctionSummaries(dealer: DealerDoc, groupIds: unknown[]) {
 /** Auctions and work waiting for the dealer. */
 dealerRouter.get('/overview', async (req, res) => {
   const dealer = req.dealer!
-  const invitations = await Invitation.find({ dealer: dealer._id })
-    .sort({ createdAt: -1 })
-    .limit(100)
-  const found = await auctionSummaries(
-    dealer,
-    invitations.map((i) => i.group),
-  )
-  const name = await carNames(found.map((a) => a.group.car))
-  const orders = await Order.find({ dealer: dealer._id }, 'step payment').lean()
-  const won = await Quote.countDocuments({ dealer: dealer._id, status: 'won' })
-  const quoted = await Quote.countDocuments({ dealer: dealer._id })
-  const paidOut = await Payment.find({ _id: { $in: orders.map((o) => o.payment) }, state: 'split' })
+  const invited = await db.query.invitations.findMany({
+    where: eq(invitations.dealerId, dealer.id),
+    orderBy: desc(invitations.createdAt),
+    limit: 100,
+  })
+  const [found, steps, quoted, won, agreementsWaiting] = await Promise.all([
+    auctionSummaries(
+      dealer,
+      invited.map((i) => i.groupId),
+    ),
+    // Orders at each step, and the dealer's share of tokens already paid out
+    db
+      .select({
+        step: orders.step,
+        count: count(),
+        paidOut:
+          sql`coalesce(sum(${payments.dealerPaise}) filter (where ${payments.state} = 'split'), 0)`.mapWith(
+            Number,
+          ),
+      })
+      .from(orders)
+      .innerJoin(payments, eq(payments.id, orders.paymentId))
+      .where(eq(orders.dealerId, dealer.id))
+      .groupBy(orders.step),
+    db.$count(quotes, eq(quotes.dealerId, dealer.id)),
+    db.$count(quotes, and(eq(quotes.dealerId, dealer.id), eq(quotes.status, 'won'))),
+    db.$count(
+      agreements,
+      and(eq(agreements.dealerId, dealer.id), eq(agreements.status, 'proposed')),
+    ),
+  ])
   res.json({
     dealer: {
       name: dealer.legalName,
       status: dealer.status,
       vendorApproved: dealer.vendorApproved,
     },
-    auctions: found.map((a) => ({ ...a.summary, carName: name(a.group.car) })),
-    agreementsWaiting: await Agreement.countDocuments({ dealer: dealer._id, status: 'proposed' }),
+    auctions: found.map((a) => a.summary),
+    agreementsWaiting,
     stats: {
       quoted,
       won,
-      activeOrders: orders.filter((o) => !['completed', 'cancelled'].includes(o.step)).length,
-      delivered: orders.filter((o) => o.step === 'completed').length,
-      tokensPaise: paidOut.reduce((s, p) => s + p.dealerPaise, 0),
+      activeOrders: steps
+        .filter((s) => !['completed', 'cancelled'].includes(s.step))
+        .reduce((sum, s) => sum + s.count, 0),
+      delivered: steps.find((s) => s.step === 'completed')?.count ?? 0,
+      tokensPaise: steps.reduce((sum, s) => sum + s.paidOut, 0),
     },
   })
 })
@@ -132,45 +153,49 @@ dealerRouter.get('/overview', async (req, res) => {
 dealerRouter.get('/auctions/:id', async (req, res) => {
   const dealer = req.dealer!
   const id = idParam(req.params)
-  const invitation = await Invitation.findOne({ group: id, dealer: dealer._id })
+  const own = and(eq(invitations.groupId, id), eq(invitations.dealerId, dealer.id))
+  const invitation = await db.query.invitations.findFirst({ where: own })
   const [found] = invitation ? await auctionSummaries(dealer, [id]) : []
   if (!invitation || !found) throw notFound('Auction')
-  if (!invitation.viewedAt)
-    await Invitation.updateOne({ _id: invitation._id }, { $set: { viewedAt: new Date() } })
+  if (!invitation.viewedAt) await db.update(invitations).set({ viewedAt: new Date() }).where(own)
   const { group, quote, summary } = found
-  const rules = group.rules as DealRules
-  const variants = await Variant.find({ _id: { $in: group.mix.map((m) => m.variantId) } }).lean()
-  const colours = await Member.aggregate<{
-    _id: { variant: unknown; colour: string }
-    count: number
-  }>([
-    { $match: { group: group._id, state: { $in: ['paid', 'confirmed'] } } },
-    { $group: { _id: { variant: '$variant', colour: '$colour' }, count: { $sum: 1 } } },
+  const { rules } = group
+  const [chosen, colours] = await Promise.all([
+    db.query.variants.findMany({
+      where: inArray(
+        variants.id,
+        group.mix.map((m) => m.variantId),
+      ),
+    }),
+    db
+      .select({ variantId: members.variantId, colour: members.colour, count: count() })
+      .from(members)
+      .where(and(eq(members.groupId, id), inArray(members.state, ['paid', 'confirmed'])))
+      .groupBy(members.variantId, members.colour),
   ])
   const tier = tierFor(group.baseCount, rules.tierSizes)
   res.json({
     auction: {
       ...summary,
-      carName: (await carNames([group.car]))(group.car),
       tier,
       tierSizes: rules.tierSizes.filter((s) => s <= tier),
       dropoutPercent: rules.dropoutPercent,
     },
     lines: group.mix.map((m) => {
-      const v = variants.find((x) => String(x._id) === m.variantId)!
+      const v = chosen.find((x) => x.id === m.variantId)!
       return {
         variantId: m.variantId,
         name: `${v.name}, ${v.fuel} ${v.gearbox}`,
         count: m.count,
         listPaise: v.exShowroomPaise,
-        minimums: group.toObject().minimums.find((x) => x.variantId === m.variantId)?.tiers ?? [],
+        minimums: group.minimums.find((x) => x.variantId === m.variantId)?.tiers ?? [],
         colours: colours
-          .filter((c) => String(c._id.variant) === m.variantId)
-          .map((c) => ({ colour: c._id.colour, count: c.count })),
+          .filter((c) => c.variantId === m.variantId)
+          .map((c) => ({ colour: c.colour, count: c.count })),
       }
     }),
     quote: quote && {
-      lines: quote.toObject().lines as unknown as QuoteLine[],
+      lines: quote.lines,
       perks: quote.perks,
       colourNote: quote.colourNote,
       deliveryDays: quote.deliveryDays,
@@ -186,7 +211,7 @@ dealerRouter.put('/auctions/:id/quote', async (req, res) => {
       lines: z
         .array(
           z.object({
-            variantId: objectId,
+            variantId: recordId,
             exShowroomPaise: paise.min(1),
             rtoPaise: paise,
             insurancePaise: paise,
@@ -214,20 +239,20 @@ dealerRouter.post('/auctions/:id/decision', async (req, res) => {
 // ---------- Agreements ----------
 /** The dealer's discount agreements. */
 dealerRouter.get('/agreements', async (req, res) => {
-  const agreements = await Agreement.find({ dealer: req.dealer!._id }).sort({ createdAt: -1 })
-  const name = await carNames(agreements.map((a) => a.car))
-  const variants = await Variant.find({
-    _id: { $in: agreements.flatMap((a) => a.minimums.map((m) => m.variantId)) },
-  }).lean()
+  const found = await db.query.agreements.findMany({
+    where: eq(agreements.dealerId, req.dealer!.id),
+    orderBy: desc(agreements.createdAt),
+    with: { car: { with: { brand: true, variants: { columns: { id: true, name: true } } } } },
+  })
   res.json({
-    agreements: agreements.map((a) => ({
+    agreements: found.map((a) => ({
       id: a.id,
-      carName: name(a.car),
+      carName: carLabel(a.car),
       status: a.status,
       validUntil: a.validUntil,
-      minimums: a.toObject().minimums.map((m) => ({
+      minimums: a.minimums.map((m) => ({
         tiers: m.tiers,
-        variant: variants.find((v) => String(v._id) === m.variantId)?.name ?? 'Variant',
+        variant: a.car.variants.find((v) => v.id === m.variantId)?.name ?? 'Variant',
       })),
     })),
   })
@@ -235,16 +260,19 @@ dealerRouter.get('/agreements', async (req, res) => {
 /** Accepts or declines an agreement. */
 dealerRouter.post('/agreements/:id/answer', async (req, res) => {
   const { accept } = z.object({ accept: z.boolean() }).parse(req.body)
-  const updated = await Agreement.findOneAndUpdate(
-    {
-      _id: idParam(req.params),
-      dealer: req.dealer!._id,
-      status: 'proposed',
-      validUntil: { $gt: new Date() },
-    },
-    { $set: { status: accept ? 'accepted' : 'declined', respondedAt: new Date() } },
-  )
-  if (!updated) throw conflict('This agreement is no longer open.')
+  const updated = await db
+    .update(agreements)
+    .set({ status: accept ? 'accepted' : 'declined', respondedAt: new Date() })
+    .where(
+      and(
+        eq(agreements.id, idParam(req.params)),
+        eq(agreements.dealerId, req.dealer!.id),
+        eq(agreements.status, 'proposed'),
+        gt(agreements.validUntil, new Date()),
+      ),
+    )
+    .returning({ id: agreements.id })
+  if (!updated.length) throw conflict('This agreement is no longer open.')
   emit('admin', 'ops.changed')
   res.json({ ok: true })
 })
@@ -252,32 +280,39 @@ dealerRouter.post('/agreements/:id/answer', async (req, res) => {
 // ---------- Stock ----------
 /** Stock for each variant of the dealer's brands. */
 dealerRouter.get('/inventory', async (req, res) => {
-  const cars = (await Car.find({ brand: { $in: req.dealer!.brands }, active: true })
-    .populate('brand')
-    .lean()) as any[]
-  const variants = await Variant.find({ car: { $in: cars.map((c) => c._id) }, active: true }).lean()
-  const stock = await Inventory.find({ dealer: req.dealer!._id }).lean()
-  const interest = await Interest.aggregate<{ _id: unknown; count: number }>([
-    { $match: { car: { $in: cars.map((c) => c._id) } } },
-    { $group: { _id: '$car', count: { $sum: 1 } } },
+  const sold = and(inArray(cars.brandId, brandsOf(req.dealer!)), cars.active)
+  const [found, stock, interest] = await Promise.all([
+    db.query.cars.findMany({
+      where: sold,
+      orderBy: asc(cars.name),
+      with: {
+        brand: true,
+        variants: { where: eq(variants.active, true), orderBy: asc(variants.exShowroomPaise) },
+      },
+    }),
+    db.query.inventory.findMany({ where: eq(inventory.dealerId, req.dealer!.id) }),
+    db
+      .select({ carId: interests.carId, count: count() })
+      .from(interests)
+      .innerJoin(cars, eq(cars.id, interests.carId))
+      .where(sold)
+      .groupBy(interests.carId),
   ])
   res.json({
-    cars: cars.map((c) => ({
-      id: String(c._id),
-      name: `${c.brand.name} ${c.name}`,
-      interested: interest.find((i) => String(i._id) === String(c._id))?.count ?? 0,
-      variants: variants
-        .filter((v) => String(v.car) === String(c._id))
-        .map((v) => {
-          const s = stock.find((x) => String(x.variant) === String(v._id))
-          return {
-            id: String(v._id),
-            name: `${v.name}, ${v.fuel} ${v.gearbox}`,
-            listPaise: v.exShowroomPaise,
-            available: s?.available ?? 0,
-            leadDays: s?.leadDays ?? 0,
-          }
-        }),
+    cars: found.map((c) => ({
+      id: c.id,
+      name: carLabel(c),
+      interested: interest.find((i) => i.carId === c.id)?.count ?? 0,
+      variants: c.variants.map((v) => {
+        const s = stock.find((x) => x.variantId === v.id)
+        return {
+          id: v.id,
+          name: `${v.name}, ${v.fuel} ${v.gearbox}`,
+          listPaise: v.exShowroomPaise,
+          available: s?.available ?? 0,
+          leadDays: s?.leadDays ?? 0,
+        }
+      }),
     })),
   })
 })
@@ -289,15 +324,20 @@ dealerRouter.put('/inventory/:id', async (req, res) => {
       leadDays: z.number().int().min(0).max(365),
     })
     .parse(req.body)
-  const variant = await Variant.findById(idParam(req.params))
-  const car =
-    variant && (await Car.findOne({ _id: variant.car, brand: { $in: req.dealer!.brands } }))
-  if (!car) throw notFound('Variant')
-  await Inventory.updateOne(
-    { dealer: req.dealer!._id, variant: variant!._id },
-    { $set: body },
-    { upsert: true },
-  )
+  const variantId = idParam(req.params)
+  const [sold] = await db
+    .select({ id: variants.id })
+    .from(variants)
+    .innerJoin(cars, eq(cars.id, variants.carId))
+    .where(and(eq(variants.id, variantId), inArray(cars.brandId, brandsOf(req.dealer!))))
+  if (!sold) throw notFound('Variant')
+  await db
+    .insert(inventory)
+    .values({ dealerId: req.dealer!.id, variantId, ...body })
+    .onConflictDoUpdate({
+      target: [inventory.dealerId, inventory.variantId],
+      set: { ...body, updatedAt: new Date() },
+    })
   res.json({ ok: true })
 })
 
@@ -305,21 +345,26 @@ dealerRouter.put('/inventory/:id', async (req, res) => {
 /** Orders this dealer won. */
 dealerRouter.get('/orders', async (req, res) => {
   const { page } = pageQuery.parse(req.query)
-  const total = await Order.countDocuments({ dealer: req.dealer!._id })
-  const orders = await Order.find({ dealer: req.dealer!._id })
-    .sort({ createdAt: -1 })
-    .skip((page - 1) * PAGE_SIZE)
-    .limit(PAGE_SIZE)
-    .populate('buyer', 'name')
-    .populate('variant', 'name')
-    .lean()
-  const name = await carNames(orders.map((o) => o.car))
+  const own = eq(orders.dealerId, req.dealer!.id)
+  const [total, rows] = await Promise.all([
+    db.$count(orders, own),
+    db.query.orders.findMany({
+      where: own,
+      orderBy: [desc(orders.createdAt), desc(orders.id)],
+      ...pageOf(page),
+      with: {
+        ...withCar,
+        buyer: { columns: { name: true } },
+        variant: { columns: { name: true } },
+      },
+    }),
+  ])
   res.json({
     total,
-    rows: orders.map((o: any) => ({
-      id: String(o._id),
+    rows: rows.map((o) => ({
+      id: o.id,
       buyer: o.buyer.name,
-      carName: name(o.car),
+      carName: carLabel(o.car),
       variant: o.variant.name,
       colour: o.colour,
       step: o.step,
@@ -332,14 +377,13 @@ dealerRouter.get('/orders', async (req, res) => {
 /** One order. */
 dealerRouter.get('/orders/:id', async (req, res) => {
   const { order, view } = await orderView(idParam(req.params))
-  if (String(order.dealer) !== req.dealer!.id) throw notFound('Order')
+  if (order.dealerId !== req.dealer!.id) throw notFound('Order')
   res.json({ order: view })
 })
 /** Uploads a booking receipt. */
 dealerRouter.post('/orders/:id/receipt', async (req, res) => {
-  const { fileId } = z.object({ fileId: objectId }).parse(req.body)
-  if (!(await File.exists({ _id: fileId, uploadedBy: req.user!._id })))
-    throw badRequest('Upload the receipt again.')
+  const { fileId } = z.object({ fileId: recordId }).parse(req.body)
+  if (!(await isOwnFile(fileId, req.user!.id))) throw badRequest('Upload the receipt again.')
   await uploadReceipt(req.dealer!, idParam(req.params), fileId)
   res.json({ ok: true })
 })
@@ -362,9 +406,15 @@ dealerRouter.patch('/orders/:id', async (req, res) => {
 /** The dealership's details and documents. */
 dealerRouter.get('/profile', async (req, res) => {
   const d = req.dealer!
-  const [brands, documents] = await Promise.all([
-    Brand.find({ _id: { $in: d.brands } }),
-    DealerDocument.find({ dealer: d._id }).sort({ createdAt: -1 }),
+  const [sold, documents] = await Promise.all([
+    db.query.brands.findMany({
+      where: inArray(brands.id, brandsOf(d)),
+      orderBy: asc(brands.name),
+    }),
+    db.query.dealerDocuments.findMany({
+      where: eq(dealerDocuments.dealerId, d.id),
+      orderBy: desc(dealerDocuments.createdAt),
+    }),
   ])
   res.json({
     profile: {
@@ -375,13 +425,13 @@ dealerRouter.get('/profile', async (req, res) => {
       status: d.status,
       statusReason: d.statusReason,
       vendorApproved: d.vendorApproved,
-      brands: brands.map((b) => b.name),
+      brands: sold.map((b) => b.name),
     },
     documents: documents.map((x) => ({
       id: x.id,
       type: x.type,
       status: x.status,
-      url: `/api/v1/files/${x.file}`,
+      url: `/api/v1/files/${x.fileId}`,
       at: x.createdAt,
     })),
   })
@@ -389,18 +439,16 @@ dealerRouter.get('/profile', async (req, res) => {
 /** Updates contact details. */
 dealerRouter.patch('/profile', async (req, res) => {
   const body = z.object({ phone: text(20, 8), address: z.string().trim().max(400) }).parse(req.body)
-  req.dealer!.set(body)
-  await req.dealer!.save()
+  await db.update(dealers).set(body).where(eq(dealers.id, req.dealer!.id))
   res.json({ ok: true })
 })
 /** Adds a document for checking. */
 dealerRouter.post('/documents', async (req, res) => {
   const body = z
-    .object({ type: z.enum(['gst', 'licence', 'authorisation', 'other']), fileId: objectId })
+    .object({ type: z.enum(['gst', 'licence', 'authorisation', 'other']), fileId: recordId })
     .parse(req.body)
-  if (!(await File.exists({ _id: body.fileId, uploadedBy: req.user!._id })))
-    throw badRequest('Upload the document again.')
-  await DealerDocument.create({ dealer: req.dealer!._id, type: body.type, file: body.fileId })
+  if (!(await isOwnFile(body.fileId, req.user!.id))) throw badRequest('Upload the document again.')
+  await db.insert(dealerDocuments).values({ dealerId: req.dealer!.id, ...body })
   emit('admin', 'ops.changed')
   res.status(201).json({ ok: true })
 })

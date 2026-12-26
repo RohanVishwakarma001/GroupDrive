@@ -12,13 +12,13 @@ if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
     { NodeSDK },
     { HttpInstrumentation },
     { ExpressInstrumentation },
-    { MongooseInstrumentation },
+    { PgInstrumentation },
     { UndiciInstrumentation },
   ] = await Promise.all([
     import('@opentelemetry/sdk-node'),
     import('@opentelemetry/instrumentation-http'),
     import('@opentelemetry/instrumentation-express'),
-    import('@opentelemetry/instrumentation-mongoose'),
+    import('@opentelemetry/instrumentation-pg'),
     import('@opentelemetry/instrumentation-undici'),
   ])
   sdk = new NodeSDK({
@@ -33,8 +33,8 @@ if (process.env.OTEL_EXPORTER_OTLP_ENDPOINT) {
         },
       }),
       new ExpressInstrumentation(),
-      // Record which query ran, but never the values in it
-      new MongooseInstrumentation({ dbStatementSerializer: (operation) => operation }),
+      // Records each query with $1, $2 in place of the values
+      new PgInstrumentation({ enhancedDatabaseReporting: false }),
       new UndiciInstrumentation(), // Calls to the payment and SMS services
     ],
   })

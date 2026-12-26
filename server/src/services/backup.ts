@@ -1,20 +1,53 @@
 // Encrypted copies of the whole database, stored with the uploaded files.
-// MongoDB Atlas takes its own snapshots too; this is a second copy outside the database host.
+// The database host keeps its own backups too; this is a second copy outside it.
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto'
 import { promisify } from 'node:util'
 import { gunzip, gzip } from 'node:zlib'
-import mongoose from 'mongoose'
+import { getTableName, sql } from 'drizzle-orm'
 import { config } from '../config.ts'
+import { db } from '../db.ts'
 import { onJob } from '../lib/jobs.ts'
 import { logger } from '../lib/logger.ts'
 import { getFile, putFile } from '../providers/storage.ts'
+import * as t from '../schema.ts'
 
-const { EJSON } = mongoose.mongo.BSON
-/** Short-lived records that are useless or unsafe to bring back. */
-const SKIP = new Set(['Session', 'Otp', 'Rate', 'Idempotency', 'Metric'])
+/**
+ * Every table worth keeping, with linked tables after the ones they point to.
+ * Logins, codes, counters and timings are left out: they are useless or unsafe to bring back.
+ */
+export const BACKUP_TABLES = [
+  t.users,
+  t.files,
+  t.brands,
+  t.dealers,
+  t.dealerBrands,
+  t.dealerDocuments,
+  t.cars,
+  t.variants,
+  t.inventory,
+  t.interests,
+  t.agreements,
+  t.groups,
+  t.members,
+  t.groupEvents,
+  t.invitations,
+  t.quotes,
+  t.quoteRevisions,
+  t.payments,
+  t.refunds,
+  t.ledger,
+  t.webhookEvents,
+  t.orders,
+  t.cases,
+  t.reviews,
+  t.notifications,
+  t.audits,
+  t.settings,
+  t.jobs,
+]
 const encryptionKey = () => Buffer.from(config.ENCRYPTION_KEY, 'hex')
-
-type Row = { c: string; d: Record<string, unknown> }
+/** PostgreSQL writes and reads the rows itself, so no value is rounded or changed on the way. */
+type Line = { table: string; row: string }
 
 /**
  * Seven daily copies and four weekly ones. Each name is reused, so old copies are
@@ -26,23 +59,22 @@ export function backupKeys(now = new Date()): string[] {
   return day % 7 === 0 ? [daily, `backup-week-${Math.floor(day / 7) % 4}.bin`] : [daily]
 }
 
-/** Reads every collection as it was at one moment. EJSON keeps dates and IDs exact. */
-async function snapshot(): Promise<string[]> {
-  const session = await mongoose.startSession()
-  const lines: string[] = []
-  try {
-    session.startTransaction({ readConcern: { level: 'snapshot' } })
-    for (const model of Object.values(mongoose.models)) {
-      if (SKIP.has(model.modelName)) continue
-      for await (const d of model.collection.find({}, { session }))
-        lines.push(EJSON.stringify({ c: model.modelName, d }, { relaxed: false }))
-    }
-    await session.commitTransaction()
-    return lines
-  } finally {
-    await session.endSession()
-  }
-}
+/** Reads every table as it was at one moment. */
+const snapshot = () =>
+  db.transaction(
+    async (tx) => {
+      const lines: string[] = []
+      for (const table of BACKUP_TABLES) {
+        const found = await tx.execute<{ row: string }>(
+          sql`select to_jsonb(saved)::text as row from ${table} as saved`,
+        )
+        for (const { row } of found.rows)
+          lines.push(JSON.stringify({ table: getTableName(table), row } satisfies Line))
+      }
+      return lines
+    },
+    { isolationLevel: 'repeatable read', accessMode: 'read only' },
+  )
 
 /** Compresses and encrypts. The result holds the IV, the tag and the data. */
 async function pack(lines: string[]): Promise<Buffer> {
@@ -53,12 +85,12 @@ async function pack(lines: string[]): Promise<Buffer> {
   return Buffer.concat([iv, cipher.getAuthTag(), data])
 }
 /** Reverses pack. Throws if the file was damaged or the encryption key is different. */
-async function unpack(raw: Buffer): Promise<Row[]> {
+async function unpack(raw: Buffer): Promise<Line[]> {
   const decipher = createDecipheriv('aes-256-gcm', encryptionKey(), raw.subarray(0, 12))
   decipher.setAuthTag(raw.subarray(12, 28))
   const zipped = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()])
   const content = (await promisify(gunzip)(zipped)).toString('utf8')
-  return content ? content.split('\n').map((line) => EJSON.parse(line, { relaxed: false })) : []
+  return content ? content.split('\n').map((line) => JSON.parse(line) as Line) : []
 }
 
 /** Saves a backup, then reads it back to prove that it can be opened. */
@@ -70,24 +102,43 @@ export async function runBackup(keys = backupKeys()) {
     const found = (await unpack(await getFile(key))).length
     if (found !== lines.length) throw new Error(`Backup ${key} is incomplete`)
   }
-  logger.info({ keys, documents: lines.length, bytes: file.length }, 'Backup saved')
-  return { keys, documents: lines.length }
+  logger.info({ keys, rows: lines.length, bytes: file.length }, 'Backup saved')
+  return { keys, rows: lines.length }
 }
 
 /** Fills an empty database from a backup. Refuses to touch a database that is in use. */
 export async function restoreBackup(key: string) {
-  for (const model of Object.values(mongoose.models))
-    if (await model.collection.findOne({}))
-      throw new Error(`Restore needs an empty database, but ${model.modelName} has data`)
-  const rows = await unpack(await getFile(key))
-  const groups = Map.groupBy(rows, (row) => row.c)
-  for (const [name, found] of groups) {
-    const model = mongoose.models[name]
-    if (!model) throw new Error(`Unknown collection in backup: ${name}`)
-    for (let i = 0; i < found.length; i += 1000)
-      await model.collection.insertMany(found.slice(i, i + 1000).map((row) => row.d) as never[])
-  }
-  return { documents: rows.length }
+  const lines = await unpack(await getFile(key))
+  const rowsOf = Map.groupBy(lines, (line) => line.table)
+  const known = new Set<string>(BACKUP_TABLES.map((table) => getTableName(table)))
+  for (const name of rowsOf.keys())
+    if (!known.has(name)) throw new Error(`Unknown table in backup: ${name}`)
+  // Everything is restored, or nothing is
+  await db.transaction(async (tx) => {
+    for (const table of BACKUP_TABLES)
+      if (await tx.$count(table))
+        throw new Error(`Restore needs an empty database, but ${getTableName(table)} has data`)
+    for (const table of BACKUP_TABLES) {
+      const rows = (rowsOf.get(getTableName(table)) ?? []).map((line) => line.row)
+      for (let i = 0; i < rows.length; i += 1000) {
+        const part = `[${rows.slice(i, i + 1000).join(',')}]`
+        // Groups and quotes point at each other, so the winning quote is filled in afterwards
+        const source =
+          table === t.groups
+            ? sql`(select jsonb_agg(item - 'winning_quote_id') from jsonb_array_elements(${part}::jsonb) as item)`
+            : sql`${part}::jsonb`
+        await tx.execute(
+          sql`insert into ${table} select * from jsonb_populate_recordset(null::${table}, ${source})`,
+        )
+      }
+    }
+    const groups = `[${(rowsOf.get('groups') ?? []).map((line) => line.row).join(',')}]`
+    await tx.execute(sql`
+      update groups set winning_quote_id = saved.winning_quote_id
+      from jsonb_populate_recordset(null::groups, ${groups}::jsonb) as saved
+      where groups.id = saved.id and saved.winning_quote_id is not null`)
+  })
+  return { rows: lines.length }
 }
 
 // Queued once a day by index.ts

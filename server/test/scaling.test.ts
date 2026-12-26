@@ -1,6 +1,9 @@
 // Tests for caching and for running several servers at once.
 import { spawn, type ChildProcess } from 'node:child_process'
-import mongoose from 'mongoose'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { gunzipSync } from 'node:zlib'
+import { and, eq } from 'drizzle-orm'
 import { io as connect } from 'socket.io-client'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { startRedisStandIn } from './redis-stand-in.ts'
@@ -12,20 +15,42 @@ process.env.REDIS_URL = REDIS_URL
 const h = await import('./helpers.ts')
 const { redis, closeRedis } = await import('../src/lib/redis.ts')
 const { startRealtime } = await import('../src/lib/realtime.ts')
-const { Car, GroupEvent } = await import('../src/models.ts')
+const { db } = await import('../src/db.ts')
+const { cars: carTable, groupEvents, groups } = await import('../src/schema.ts')
 const { sweepGroups } = await import('../src/services/groups.ts')
 
 const PORT = 5097
 let second: ChildProcess
+/** Everything the second server sends to its tracing service. */
+let traces = ''
+const collector = createServer((req, res) => {
+  const parts: Buffer[] = []
+  req.on('data', (part) => parts.push(part))
+  req.on('end', () => {
+    const body = Buffer.concat(parts)
+    const zipped = req.headers['content-encoding'] === 'gzip'
+    traces += (zipped ? gunzipSync(body) : body).toString('latin1')
+    res.end('{}')
+  })
+})
 let io: ReturnType<typeof startRealtime>
 
-h.useDatabase()
+const databaseUrl = h.useDatabase()
 beforeAll(async () => {
   // This process is server one. Server two is a real second copy of the API.
-  io = startRealtime((await import('node:http')).createServer())
-  const uri = (mongoose.connection.getClient() as unknown as { s: { url: string } }).s.url
-  second = spawn(process.execPath, ['src/index.ts'], {
-    env: { ...process.env, MONGODB_URI: uri, REDIS_URL, PORT: String(PORT) },
+  // It starts the way production does, with tracing on.
+  io = startRealtime(createServer())
+  await new Promise<void>((r) => collector.listen(0, r))
+  const tracing = `http://localhost:${(collector.address() as AddressInfo).port}`
+  second = spawn(process.execPath, ['--import', './src/tracing.ts', 'src/index.ts'], {
+    env: {
+      ...process.env,
+      DATABASE_URL: databaseUrl,
+      REDIS_URL,
+      PORT: String(PORT),
+      OTEL_EXPORTER_OTLP_ENDPOINT: tracing,
+      OTEL_BSP_SCHEDULE_DELAY: '500',
+    },
     stdio: 'inherit',
   })
   const ready = () =>
@@ -37,6 +62,7 @@ beforeAll(async () => {
 })
 afterAll(async () => {
   second.kill()
+  collector.close()
   await io.close()
   closeRedis()
   standIn?.stop()
@@ -54,7 +80,10 @@ describe('Several servers with Redis', () => {
     expect(find(before, m.car.id)).toMatchObject({ group: null, groupReady: true })
 
     // A direct database change is not noticed, which proves the second answer was cached
-    await Car.updateOne({ _id: m.car._id }, { $set: { description: 'Changed directly' } })
+    await db
+      .update(carTable)
+      .set({ description: 'Changed directly' })
+      .where(eq(carTable.id, m.car.id))
     expect(find((await visitor.get('/cars')).body.cars, m.car.id).description).toBe('')
 
     // A real change is visible at once, on both servers
@@ -86,12 +115,20 @@ describe('Several servers with Redis', () => {
   it('moves a group on only once when servers check deadlines together', async () => {
     const m = await h.market({ minBuyers: 3, maxBuyers: 3, tierSizes: [3] })
     const id = await h.filledGroup(m, await h.newBuyers(1))
-    const group = await h.loadGroup(id)
-    group.phaseEndsAt = new Date(Date.now() - 1000)
-    await group.save()
+    const phaseEndsAt = new Date(Date.now() - 1000)
+    await db.update(groups).set({ phaseEndsAt }).where(eq(groups.id, id))
     await Promise.all([sweepGroups(), sweepGroups(), sweepGroups()])
     expect(await h.stateOf(id)).toBe('failed')
-    expect(await GroupEvent.countDocuments({ group: id, to: 'failed' })).toBe(1)
+    const failed = and(eq(groupEvents.groupId, id), eq(groupEvents.to, 'failed'))
+    expect(await db.$count(groupEvents, failed)).toBe(1)
+  })
+
+  it('traces database queries without the values in them', async () => {
+    const m = await h.market({}, 1)
+    await fetch(`http://localhost:${PORT}/api/v1/cars/${m.car.slug}`)
+    await expect.poll(() => traces, { timeout: 10_000 }).toMatch(/from "?cars"?/i)
+    // The address holds the name of the car, but the query must not
+    expect(traces.replaceAll(`/cars/${m.car.slug}`, '')).not.toContain(m.car.slug)
   })
 
   it('keeps working when Redis stops', async () => {

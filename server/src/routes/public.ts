@@ -1,30 +1,30 @@
 // Cars and groups. Anyone can browse; joining and paying need a buyer account.
+import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { Router } from 'express'
 import { z } from 'zod'
-import {
-  LEAVABLE,
-  type DealRules,
-  type GroupState,
-  type VariantMinimum,
-} from '../../../shared/rules.ts'
+import { LEAVABLE, type GroupState } from '../../../shared/rules.ts'
+import { db } from '../db.ts'
 import { cached } from '../lib/cache.ts'
 import { notFound } from '../lib/errors.ts'
-import { idParam, objectId, pageQuery, requireRole } from '../lib/http.ts'
+import { idParam, pageQuery, requireRole } from '../lib/http.ts'
+import { recordId } from '../lib/ids.ts'
 import {
-  Brand,
-  Car,
-  Dealer,
-  Group,
-  GroupEvent,
-  Interest,
-  Member,
-  Order,
-  Payment,
-  Quote,
-  Review,
-  Variant,
-  type GroupDoc,
-} from '../models.ts'
+  brands,
+  cars,
+  groupEvents,
+  groups,
+  interests,
+  members,
+  orders,
+  payments,
+  quotes,
+  reviews,
+  variants,
+  type Brand,
+  type Car,
+  type Group,
+  type Variant,
+} from '../schema.ts'
 import {
   confirmOffer,
   createGroup,
@@ -45,27 +45,26 @@ const LIVE: GroupState[] = ['open', 'payment', 'extended']
 /** Other members see only a first initial. */
 const mask = (name: string) => (name ? `${name.trim()[0]!.toUpperCase()}•••` : 'Member')
 /** The variant details visitors may see. */
-const variantView = (v: any) => ({
-  id: String(v._id),
+const variantView = (v: Variant) => ({
+  id: v.id,
   name: v.name,
   fuel: v.fuel,
   gearbox: v.gearbox,
   exShowroomPaise: v.exShowroomPaise,
   colours: v.colours,
 })
-const carView = (car: any, brand: any) => ({
-  id: String(car._id),
+const carView = (car: Car & { brand: Brand }) => ({
+  id: car.id,
   name: car.name,
   slug: car.slug,
   body: car.body,
   description: car.description,
-  image: car.image ? `/api/v1/files/${car.image}` : null,
-  brand: { id: String(brand._id), name: brand.name },
+  image: car.imageId ? `/api/v1/files/${car.imageId}` : null,
+  brand: { id: car.brand.id, name: car.brand.name },
 })
 
 /** The group details anyone may see. It never includes quotes or member details. */
-export function groupView(group: GroupDoc) {
-  const rules = group.rules as DealRules
+export function groupView(group: Group) {
   return {
     id: group.id,
     state: group.state,
@@ -80,8 +79,8 @@ export function groupView(group: GroupDoc) {
     baseCount: group.baseCount,
     failReason: group.failReason,
     createdAt: group.createdAt,
-    rules,
-    minimums: group.toObject().minimums,
+    rules: group.rules,
+    minimums: group.minimums,
   }
 }
 
@@ -91,41 +90,44 @@ publicRouter.get('/rules', async (_req, res) => {
 })
 /** Brands for the filter. */
 publicRouter.get('/brands', async (_req, res) => {
-  const brands = await cached('brands', 60, async () => {
-    const used = await Car.distinct('brand', { active: true })
-    const found = await Brand.find({ _id: { $in: used } }).sort({ name: 1 })
-    return found.map((b) => ({ id: b.id as string, name: b.name }))
-  })
-  res.json({ brands })
+  const found = await cached('brands', 60, () =>
+    db
+      .selectDistinct({ id: brands.id, name: brands.name })
+      .from(brands)
+      .innerJoin(cars, and(eq(cars.brandId, brands.id), cars.active))
+      .orderBy(brands.name),
+  )
+  res.json({ brands: found })
 })
 
 /** Every car with its variants and any open group. Searches filter this one list, so one cached copy serves them all. */
 async function loadCars() {
-  const [variants, cars] = await Promise.all([
-    Variant.find({ active: true }, 'car name fuel exShowroomPaise')
-      .sort({ exShowroomPaise: 1 })
-      .lean(),
-    Car.find({ active: true }).populate('brand').lean(),
-  ])
-  const ids = cars.map((c) => c._id)
-  const [groups, agreements] = await Promise.all([
-    Group.find({ car: { $in: ids }, state: { $in: LIVE } }),
+  const found = await db.query.cars.findMany({
+    where: eq(cars.active, true),
+    with: {
+      brand: true,
+      variants: {
+        where: eq(variants.active, true),
+        orderBy: asc(variants.exShowroomPaise),
+        columns: { name: true, fuel: true, exShowroomPaise: true },
+      },
+    },
+  })
+  const ids = found.map((c) => c.id)
+  const [live, agreements] = await Promise.all([
+    db.query.groups.findMany({
+      where: and(inArray(groups.carId, ids), inArray(groups.state, LIVE)),
+    }),
     findAgreements(ids, CITY),
   ])
-  const variantsOf = Map.groupBy(variants, (v) => String(v.car))
-  const groupOf = new Map(groups.map((g) => [String(g.car), g]))
-  return cars.map((car) => {
-    const id = String(car._id)
-    const group = groupOf.get(id)
-    const agreement = group ? undefined : agreements.get(id)
-    const minimums = ((group ?? agreement)?.toObject().minimums ?? []) as VariantMinimum[]
+  const groupOf = new Map(live.map((g) => [g.carId, g]))
+  return found.map((car) => {
+    const group = groupOf.get(car.id)
+    const agreement = group ? undefined : agreements.get(car.id)
+    const minimums = (group ?? agreement)?.minimums ?? []
     return {
-      ...carView(car, car.brand),
-      variants: (variantsOf.get(id) ?? []).map((v) => ({
-        name: v.name,
-        fuel: v.fuel as string,
-        exShowroomPaise: v.exShowroomPaise,
-      })),
+      ...carView(car),
+      variants: car.variants,
       group: group ? groupView(group) : null,
       groupReady: Boolean(group || agreement),
       minimums,
@@ -142,7 +144,7 @@ publicRouter.get('/cars', async (req, res) => {
   const q = pageQuery
     .extend({
       search: z.string().trim().max(60).optional(),
-      brand: objectId.optional(),
+      brand: recordId.optional(),
       body: z.enum(['hatchback', 'sedan', 'suv', 'mpv']).optional(),
       fuel: z.enum(['petrol', 'diesel', 'cng', 'electric', 'hybrid']).optional(),
       budget: z.coerce.number().positive().max(100_000_000).optional(),
@@ -174,29 +176,38 @@ publicRouter.get('/cars', async (req, res) => {
 /** One car with its variants, group and reviews. */
 publicRouter.get('/cars/:slug', async (req, res) => {
   const slug = z.string().max(80).parse(req.params.slug)
-  const car = await Car.findOne({ slug, active: true }).populate('brand').lean()
+  const car = await db.query.cars.findFirst({
+    where: and(eq(cars.slug, slug), cars.active),
+    with: {
+      brand: true,
+      variants: { where: eq(variants.active, true), orderBy: asc(variants.exShowroomPaise) },
+    },
+  })
   if (!car) throw notFound('Car')
-  const [variants, group, agreement, reviews, interest] = await Promise.all([
-    Variant.find({ car: car._id, active: true }).sort({ exShowroomPaise: 1 }).lean(),
-    Group.findOne({ car: car._id, city: CITY, state: { $in: LIVE } }),
-    findAgreement(car._id, CITY),
-    Review.find({ car: car._id, hidden: false })
-      .sort({ createdAt: -1 })
-      .limit(10)
-      .populate('buyer', 'name')
-      .populate('dealer', 'legalName')
-      .lean(),
-    req.user ? Interest.exists({ buyer: req.user._id, car: car._id }) : null,
+  const [group, agreement, latest, interested] = await Promise.all([
+    db.query.groups.findFirst({
+      where: and(eq(groups.carId, car.id), eq(groups.city, CITY), inArray(groups.state, LIVE)),
+    }),
+    findAgreement(car.id, CITY),
+    db.query.reviews.findMany({
+      where: and(eq(reviews.carId, car.id), eq(reviews.hidden, false)),
+      orderBy: desc(reviews.createdAt),
+      limit: 10,
+      with: { buyer: { columns: { name: true } }, dealer: { columns: { legalName: true } } },
+    }),
+    req.user
+      ? db.$count(interests, and(eq(interests.buyerId, req.user.id), eq(interests.carId, car.id)))
+      : 0,
   ])
   res.json({
-    car: carView(car, car.brand),
-    variants: variants.map(variantView),
+    car: carView(car),
+    variants: car.variants.map(variantView),
     group: group ? groupView(group) : null,
     groupReady: Boolean(agreement),
-    minimums: agreement?.toObject().minimums ?? [],
-    interested: Boolean(interest),
-    reviews: reviews.map((r: any) => ({
-      id: String(r._id),
+    minimums: agreement?.minimums ?? [],
+    interested: Boolean(interested),
+    reviews: latest.map((r) => ({
+      id: r.id,
       rating: r.rating,
       comment: r.comment,
       buyer: mask(r.buyer.name),
@@ -208,101 +219,118 @@ publicRouter.get('/cars/:slug', async (req, res) => {
 
 /** Registers interest in a car. */
 publicRouter.post('/cars/:id/interest', requireRole('buyer'), async (req, res) => {
-  const car = idParam(req.params)
-  if (!(await Car.exists({ _id: car, active: true }))) throw notFound('Car')
-  await Interest.updateOne(
-    { buyer: req.user!._id, car, city: CITY },
-    { $setOnInsert: { buyer: req.user!._id, car, city: CITY } },
-    { upsert: true },
-  )
+  const carId = idParam(req.params)
+  if (!(await db.$count(cars, and(eq(cars.id, carId), cars.active)))) throw notFound('Car')
+  await db
+    .insert(interests)
+    .values({ buyerId: req.user!.id, carId, city: CITY })
+    .onConflictDoNothing()
   res.json({ ok: true })
 })
 
 /** Groups open to join. */
 publicRouter.get('/groups', async (_req, res) => {
-  const groups = await Group.find({ state: { $in: LIVE } })
-    .sort({ reservedCount: -1 })
-    .limit(50)
-  const cars = await Car.find({ _id: { $in: groups.map((g) => g.car) } })
-    .populate('brand')
-    .lean()
-  res.json({
-    groups: groups.flatMap((g) => {
-      const car = cars.find((c) => String(c._id) === String(g.car))
-      return car ? [{ ...groupView(g), car: carView(car, car.brand) }] : []
-    }),
+  const live = await db.query.groups.findMany({
+    where: inArray(groups.state, LIVE),
+    orderBy: desc(groups.reservedCount),
+    limit: 50,
+    with: { car: { with: { brand: true } } },
   })
+  res.json({ groups: live.map((g) => ({ ...groupView(g), car: carView(g.car) })) })
 })
 
-const seat = z.object({ variantId: objectId, colour: z.string().max(60).default('Any colour') })
+const seat = z.object({ variantId: recordId, colour: z.string().max(60).default('Any colour') })
 /** Starts a group. */
 publicRouter.post('/groups', requireRole('buyer'), async (req, res) => {
-  const body = seat.extend({ carId: objectId }).parse(req.body)
+  const body = seat.extend({ carId: recordId }).parse(req.body)
   const group = await createGroup(req.user!, body.carId, body.variantId, body.colour)
   res.status(201).json({ id: group.id })
 })
 
 /** One group. Offers are included only for members allowed to see them. */
 publicRouter.get('/groups/:id', async (req, res) => {
-  const group = await Group.findById(idParam(req.params))
-  if (!group) throw notFound('Group')
-  const car = await Car.findById(group.car).populate('brand').lean()
-  const variants = await Variant.find({ _id: { $in: group.minimums.map((m) => m.variantId) } })
-    .sort({ exShowroomPaise: 1 })
-    .lean()
-  const members = await Member.find({
-    group: group._id,
-    state: { $in: ['reserved', 'paid', 'confirmed'] },
+  const id = idParam(req.params)
+  const group = await db.query.groups.findFirst({
+    where: eq(groups.id, id),
+    with: { car: { with: { brand: true } } },
   })
-    .sort({ createdAt: 1 })
-    .populate('buyer', 'name')
-    .lean()
-  const events = await GroupEvent.find({ group: group._id }).sort({ createdAt: 1 }).lean()
-  const me =
+  if (!group) throw notFound('Group')
+  const offered = group.minimums.map((m) => m.variantId)
+  const [choices, present, events, me] = await Promise.all([
+    db.query.variants.findMany({
+      where: inArray(variants.id, offered),
+      orderBy: asc(variants.exShowroomPaise),
+    }),
+    db.query.members.findMany({
+      where: and(
+        eq(members.groupId, id),
+        inArray(members.state, ['reserved', 'paid', 'confirmed']),
+      ),
+      orderBy: [asc(members.createdAt), asc(members.id)],
+      with: { buyer: { columns: { name: true } } },
+    }),
+    db.query.groupEvents.findMany({
+      where: eq(groupEvents.groupId, id),
+      orderBy: [asc(groupEvents.createdAt), asc(groupEvents.id)],
+    }),
     req.user?.role === 'buyer'
-      ? await Member.findOne({ group: group._id, buyer: req.user._id })
-      : null
-  const payment = me ? await Payment.findOne({ member: me._id }).sort({ createdAt: -1 }) : null
-  const order = me ? await Order.findOne({ member: me._id }, '_id') : null
+      ? db.query.members.findFirst({
+          where: and(eq(members.groupId, id), eq(members.buyerId, req.user.id)),
+        })
+      : undefined,
+  ])
+  const [payment, order] = me
+    ? await Promise.all([
+        db.query.payments.findFirst({
+          where: eq(payments.memberId, me.id),
+          orderBy: desc(payments.createdAt),
+        }),
+        db.query.orders.findFirst({ where: eq(orders.memberId, me.id), columns: { id: true } }),
+      ])
+    : []
 
   // Offers are only for members holding a paid token, and only once bidding has closed.
   let offers = null
-  const published = Boolean(group.winningQuote) && !['failed', 'cancelled'].includes(group.state)
+  const published = Boolean(group.winningQuoteId) && !['failed', 'cancelled'].includes(group.state)
   if (published && me && ['paid', 'confirmed'].includes(me.state)) {
-    const quotes = await Quote.find({ group: group._id }).sort({ totalPaise: 1, pricedAt: 1 })
-    const dealers = await Dealer.find({ _id: { $in: quotes.map((q) => q.dealer) } })
-    offers = quotes.map((q) => ({
+    const bids = await db.query.quotes.findMany({
+      where: eq(quotes.groupId, id),
+      orderBy: [asc(quotes.totalPaise), asc(quotes.pricedAt)],
+      with: { dealer: { columns: { legalName: true } } },
+    })
+    offers = bids.map((q) => ({
       id: q.id,
       winner: q.status === 'won',
-      dealer: dealers.find((d) => d.id === String(q.dealer))!.legalName,
+      dealer: q.dealer.legalName,
       perks: q.perks,
       colourNote: q.colourNote,
       deliveryDays: q.deliveryDays,
-      line: q.toObject().lines.find((l) => l.variantId === String(me.variant)),
+      line: q.lines.find((l) => l.variantId === me.variantId),
     }))
   }
   res.json({
     group: groupView(group),
-    car: carView(car, car!.brand),
-    variants: variants.map(variantView),
+    car: carView(group.car),
+    variants: choices.map(variantView),
     offers,
-    members: members.map((m: any) => ({
+    members: present.map((m) => ({
       name: mask(m.buyer.name),
-      variantId: String(m.variant),
+      variantId: m.variantId,
       paid: m.state !== 'reserved',
-      you: Boolean(me && String(m._id) === me.id),
+      you: m.id === me?.id,
     })),
     events: events.map((e) => ({ to: e.to, reason: e.reason, at: e.createdAt })),
-    me: me && {
-      state: me.state,
-      variantId: String(me.variant),
-      colour: me.colour,
-      orderId: order?.id ?? null,
-      payment: payment && { id: payment.id, state: payment.state },
-      canLeave:
-        LEAVABLE.includes(group.state as GroupState) &&
-        ['waitlisted', 'reserved', 'paid'].includes(me.state),
-    },
+    me: me
+      ? {
+          state: me.state,
+          variantId: me.variantId,
+          colour: me.colour,
+          orderId: order?.id ?? null,
+          payment: payment ? { id: payment.id, state: payment.state } : null,
+          canLeave:
+            LEAVABLE.includes(group.state) && ['waitlisted', 'reserved', 'paid'].includes(me.state),
+        }
+      : null,
   })
 })
 /** Joins a group. */
@@ -337,7 +365,10 @@ publicRouter.post('/groups/:id/opt-out', requireRole('buyer'), async (req, res) 
 
 /** The state of one of the buyer's own payments. */
 publicRouter.get('/payments/:id', requireRole('buyer'), async (req, res) => {
-  const find = () => Payment.findOne({ _id: idParam(req.params), buyer: req.user!._id })
+  const find = () =>
+    db.query.payments.findFirst({
+      where: and(eq(payments.id, idParam(req.params)), eq(payments.buyerId, req.user!.id)),
+    })
   let payment = await find()
   if (!payment) throw notFound('Payment')
   // Ask the gateway directly in case its message to us is delayed.
@@ -350,7 +381,7 @@ publicRouter.get('/payments/:id', requireRole('buyer'), async (req, res) => {
       id: payment.id,
       state: payment.state,
       amountPaise: payment.amountPaise,
-      groupId: String(payment.group),
+      groupId: payment.groupId,
     },
   })
 })

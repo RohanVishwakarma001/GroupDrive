@@ -1,610 +1,888 @@
-// Every database collection. Unknown fields are refused, and unique indexes protect against duplicates.
-import mongoose, { Schema, type InferSchemaType, type HydratedDocument } from 'mongoose'
+// Every database table. Foreign keys, unique indexes and checks make PostgreSQL itself refuse bad data.
+// After a change here, run "npm run db:generate" and review the new file in server/migrations.
+import { relations, sql } from 'drizzle-orm'
+import {
+  bigint,
+  boolean,
+  check,
+  index,
+  integer,
+  json,
+  jsonb,
+  pgEnum,
+  pgTable,
+  primaryKey,
+  text,
+  timestamp,
+  unique,
+  uniqueIndex,
+  uuid,
+  type AnyPgColumn,
+} from 'drizzle-orm/pg-core'
+import type {
+  DealRules,
+  GroupState,
+  MixEntry,
+  QuoteLine,
+  VariantMinimum,
+} from '../../shared/rules.ts'
+import type { Checkout, GatewayEvent } from './providers/payments.ts'
 
-const id = Schema.Types.ObjectId
-const mixed = Schema.Types.Mixed
-const opts = { timestamps: true, strict: 'throw' } as const
-/** A link to another collection. */
-const ref = (name: string, required = true) => ({ type: id, ref: name, required })
-/** Money: a whole number of paise, never negative. */
-const paise = { type: Number, required: true, min: 0, validate: Number.isInteger } as const
-const tier = new Schema(
-  { size: { type: Number, required: true }, discountPaise: paise },
-  { _id: false },
-)
-const variantMinimum = new Schema(
-  { variantId: { type: String, required: true }, tiers: [tier] },
-  { _id: false },
-)
-const quoteLine = new Schema(
-  {
-    variantId: { type: String, required: true },
-    exShowroomPaise: paise,
-    rtoPaise: paise,
-    insurancePaise: paise,
-    otherPaise: paise,
-    tiers: [tier],
-  },
-  { _id: false },
-)
+/** IDs are time-ordered, so new rows are added at the end of each index. */
+const id = () =>
+  uuid()
+    .primaryKey()
+    .default(sql`uuidv7()`)
+const time = () => timestamp({ withTimezone: true })
+/** The database's clock, so every server agrees on the order of events. */
+const clock = sql`clock_timestamp()`
+const times = {
+  createdAt: time().notNull().default(clock),
+  updatedAt: time()
+    .notNull()
+    .default(clock)
+    .$onUpdate(() => clock),
+}
+/** Money: whole paise. Values can pass the limit of a normal integer. */
+const paise = () => bigint({ mode: 'number' }).notNull()
+/** Refuses values below a minimum. */
+const atLeast = (name: string, column: AnyPgColumn, min = 0) =>
+  check(name, sql`${column} >= ${sql.raw(String(min))}`)
+
+// ---------- Fixed choices ----------
+export const userRole = pgEnum('user_role', ['buyer', 'dealer', 'admin', 'owner'])
+export const userStatus = pgEnum('user_status', ['invited', 'active', 'suspended', 'deleted'])
+export const dealerStatus = pgEnum('dealer_status', [
+  'pending',
+  'verified',
+  'rejected',
+  'suspended',
+])
+export const documentType = pgEnum('document_type', ['gst', 'licence', 'authorisation', 'other'])
+export const documentStatus = pgEnum('document_status', ['submitted', 'approved', 'rejected'])
+export const carBody = pgEnum('car_body', ['hatchback', 'sedan', 'suv', 'mpv'])
+export const fuelType = pgEnum('fuel_type', ['petrol', 'diesel', 'cng', 'electric', 'hybrid'])
+export const gearboxType = pgEnum('gearbox_type', ['manual', 'automatic'])
+export const agreementStatus = pgEnum('agreement_status', [
+  'proposed',
+  'accepted',
+  'declined',
+  'ended',
+])
+const GROUP_STATES = [
+  'open',
+  'payment',
+  'extended',
+  'bidding',
+  'negotiation',
+  'confirmation',
+  'repricing',
+  'dealer_decision',
+  'booking',
+  'completed',
+  'failed',
+  'cancelled',
+] as const satisfies readonly GroupState[]
+export const groupState = pgEnum('group_state', GROUP_STATES)
+export const memberState = pgEnum('member_state', [
+  'waitlisted',
+  'reserved',
+  'paid',
+  'confirmed',
+  'opted_out',
+  'left',
+  'released',
+  'refunded',
+])
+export const quoteStatus = pgEnum('quote_status', ['submitted', 'won', 'lost'])
+export const paymentState = pgEnum('payment_state', [
+  'created',
+  'failed',
+  'paid',
+  'refund_pending',
+  'refunded',
+  'split_pending',
+  'split',
+])
+export const splitReason = pgEnum('split_reason', ['sale', 'forfeit'])
+export const refundState = pgEnum('refund_state', ['pending', 'done', 'problem'])
+export const ledgerAccount = pgEnum('ledger_account', ['held', 'buyer', 'groupdrive', 'dealer'])
+export const orderStep = pgEnum('order_step', [
+  'awaiting_booking',
+  'receipt_review',
+  'booked',
+  'invoiced',
+  'registered',
+  'delivered',
+  'completed',
+  'cancelled',
+])
+export const caseKind = pgEnum('case_kind', [
+  'loan_rejected',
+  'dealer_default',
+  'receipt_review',
+  'dispute',
+  'payment_problem',
+])
+export const caseState = pgEnum('case_state', ['open', 'resolved'])
+export const jobState = pgEnum('job_state', ['waiting', 'done', 'failed'])
 
 // ---------- People ----------
 /** Buyers, dealers and admins. Secrets are stored encrypted or hashed. */
-const userSchema = new Schema(
+export const users = pgTable(
+  'users',
   {
-    role: { type: String, enum: ['buyer', 'dealer', 'admin', 'owner'], required: true },
-    status: {
-      type: String,
-      enum: ['invited', 'active', 'suspended', 'deleted'],
-      default: 'active',
-    },
-    phone: String,
-    email: { type: String, lowercase: true, trim: true },
-    name: { type: String, default: '' },
-    city: { type: String, default: 'Dehradun' },
-    adultConfirmedAt: Date,
-    termsAcceptedAt: Date,
-    activeReservations: { type: Number, default: 0, min: 0 },
-    passwordHash: String,
-    totpSecret: String,
-    totpEnabled: { type: Boolean, default: false },
-    totpLastStep: { type: Number, default: 0 },
-    recoveryHashes: [String],
-    setupHash: String,
-    setupExpiresAt: Date,
+    id: id(),
+    role: userRole().notNull(),
+    status: userStatus().notNull().default('active'),
+    phone: text().unique(),
+    email: text().unique(),
+    name: text().notNull().default(''),
+    city: text().notNull().default('Dehradun'),
+    adultConfirmedAt: time(),
+    termsAcceptedAt: time(),
+    activeReservations: integer().notNull().default(0),
+    passwordHash: text(),
+    totpSecret: text(),
+    totpEnabled: boolean().notNull().default(false),
+    totpLastStep: integer().notNull().default(0),
+    recoveryHashes: text()
+      .array()
+      .notNull()
+      .default(sql`'{}'`),
+    setupHash: text().unique(),
+    setupExpiresAt: time(),
+    ...times,
   },
-  opts,
+  (t) => [
+    index().on(t.role, t.createdAt),
+    atLeast('users_reservations_check', t.activeReservations),
+    check('users_email_check', sql`${t.email} = lower(${t.email})`),
+  ],
 )
-userSchema.index(
-  { phone: 1 },
-  { unique: true, partialFilterExpression: { phone: { $type: 'string' } } },
-)
-userSchema.index(
-  { email: 1 },
-  { unique: true, partialFilterExpression: { email: { $type: 'string' } } },
-)
-userSchema.index({ setupHash: 1 }, { sparse: true })
 
 /** One login on one device. */
-const sessionSchema = new Schema(
+export const sessions = pgTable(
+  'sessions',
   {
-    user: ref('User'),
-    hash: { type: String, required: true },
-    previousHash: String,
-    rotatedAt: Date,
-    expiresAt: { type: Date, required: true },
-    revokedAt: Date,
-    device: String,
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id),
+    hash: text().notNull(),
+    previousHash: text(),
+    rotatedAt: time(),
+    expiresAt: time().notNull(),
+    revokedAt: time(),
+    device: text(),
+    ...times,
   },
-  opts,
+  (t) => [index().on(t.userId), index().on(t.expiresAt)],
 )
-sessionSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
-sessionSchema.index({ user: 1 })
 
 /** Login codes, stored as hashes. */
-const otpSchema = new Schema(
+export const otps = pgTable(
+  'otps',
   {
-    phoneHash: { type: String, required: true, unique: true },
-    codeHash: { type: String, required: true },
-    attempts: { type: Number, default: 0 },
-    expiresAt: { type: Date, required: true },
+    phoneHash: text().primaryKey(),
+    codeHash: text().notNull(),
+    attempts: integer().notNull().default(0),
+    expiresAt: time().notNull(),
   },
-  opts,
+  (t) => [index().on(t.expiresAt)],
 )
-otpSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
 
 /** Attempt counters for rate limits. */
-const rateSchema = new Schema({
-  _id: String,
-  count: { type: Number, default: 0 },
-  expiresAt: { type: Date, required: true },
-})
-rateSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 })
+export const rates = pgTable(
+  'rates',
+  {
+    key: text().primaryKey(),
+    count: integer().notNull().default(1),
+    expiresAt: time().notNull(),
+  },
+  (t) => [index().on(t.expiresAt)],
+)
 
 /** A dealership, linked to its login. */
-const dealerSchema = new Schema(
+export const dealers = pgTable('dealers', {
+  id: id(),
+  userId: uuid()
+    .notNull()
+    .unique()
+    .references(() => users.id),
+  legalName: text().notNull(),
+  gstin: text().notNull().unique(),
+  phone: text().notNull(),
+  address: text().notNull().default(''),
+  city: text().notNull().default('Dehradun'),
+  status: dealerStatus().notNull().default('pending'),
+  statusReason: text(),
+  vendorId: text(),
+  vendorApproved: boolean().notNull().default(false),
+  ...times,
+})
+/** The brands each dealer sells. */
+export const dealerBrands = pgTable(
+  'dealer_brands',
   {
-    user: { ...ref('User'), unique: true },
-    legalName: { type: String, required: true },
-    gstin: { type: String, required: true, unique: true, uppercase: true },
-    phone: { type: String, required: true },
-    address: { type: String, default: '' },
-    city: { type: String, default: 'Dehradun' },
-    brands: [{ type: id, ref: 'Brand' }],
-    status: {
-      type: String,
-      enum: ['pending', 'verified', 'rejected', 'suspended'],
-      default: 'pending',
-    },
-    statusReason: String,
-    vendorId: String,
-    vendorApproved: { type: Boolean, default: false },
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    brandId: uuid()
+      .notNull()
+      .references(() => brands.id),
   },
-  opts,
+  (t) => [primaryKey({ columns: [t.dealerId, t.brandId] }), index().on(t.brandId)],
 )
 /** Papers a dealer uploads for checking. */
-const dealerDocumentSchema = new Schema(
+export const dealerDocuments = pgTable(
+  'dealer_documents',
   {
-    dealer: ref('Dealer'),
-    type: { type: String, enum: ['gst', 'licence', 'authorisation', 'other'], required: true },
-    file: ref('File'),
-    status: { type: String, enum: ['submitted', 'approved', 'rejected'], default: 'submitted' },
+    id: id(),
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    type: documentType().notNull(),
+    fileId: uuid()
+      .notNull()
+      .references(() => files.id),
+    status: documentStatus().notNull().default('submitted'),
+    ...times,
   },
-  opts,
+  (t) => [index().on(t.dealerId, t.type), index().on(t.fileId)],
 )
-dealerDocumentSchema.index({ dealer: 1, type: 1 })
 
 /** Details of an uploaded file. The file itself is in storage. */
-const fileSchema = new Schema(
-  {
-    key: { type: String, required: true, unique: true },
-    name: String,
-    contentType: { type: String, required: true },
-    size: Number,
-    public: { type: Boolean, default: false },
-    uploadedBy: ref('User'),
-  },
-  opts,
-)
+export const files = pgTable('files', {
+  id: id(),
+  key: text().notNull().unique(),
+  name: text(),
+  contentType: text().notNull(),
+  size: integer(),
+  public: boolean().notNull().default(false),
+  uploadedById: uuid()
+    .notNull()
+    .references(() => users.id),
+  ...times,
+})
 
 // ---------- Catalogue ----------
 /** Car makers. */
-const brandSchema = new Schema(
-  {
-    name: { type: String, required: true, unique: true },
-    slug: { type: String, required: true, unique: true },
-  },
-  opts,
-)
+export const brands = pgTable('brands', {
+  id: id(),
+  name: text().notNull().unique(),
+  slug: text().notNull().unique(),
+  ...times,
+})
 /** Car models. */
-const carSchema = new Schema(
+export const cars = pgTable(
+  'cars',
   {
-    brand: ref('Brand'),
-    name: { type: String, required: true },
-    slug: { type: String, required: true, unique: true },
-    body: { type: String, enum: ['hatchback', 'sedan', 'suv', 'mpv'], required: true },
-    description: { type: String, default: '' },
-    image: ref('File', false),
-    active: { type: Boolean, default: true },
+    id: id(),
+    brandId: uuid()
+      .notNull()
+      .references(() => brands.id),
+    name: text().notNull(),
+    slug: text().notNull().unique(),
+    body: carBody().notNull(),
+    description: text().notNull().default(''),
+    imageId: uuid().references(() => files.id),
+    active: boolean().notNull().default(true),
+    ...times,
   },
-  opts,
+  (t) => [index().on(t.brandId, t.active)],
 )
-carSchema.index({ brand: 1, active: 1 })
 /** Versions of a car, each with its listed price. */
-const variantSchema = new Schema(
+export const variants = pgTable(
+  'variants',
   {
-    car: ref('Car'),
-    name: { type: String, required: true },
-    fuel: { type: String, enum: ['petrol', 'diesel', 'cng', 'electric', 'hybrid'], required: true },
-    gearbox: { type: String, enum: ['manual', 'automatic'], required: true },
-    exShowroomPaise: paise,
-    colours: [String],
-    active: { type: Boolean, default: true },
+    id: id(),
+    carId: uuid()
+      .notNull()
+      .references(() => cars.id),
+    name: text().notNull(),
+    fuel: fuelType().notNull(),
+    gearbox: gearboxType().notNull(),
+    exShowroomPaise: paise(),
+    colours: text()
+      .array()
+      .notNull()
+      .default(sql`'{}'`),
+    active: boolean().notNull().default(true),
+    ...times,
   },
-  opts,
+  (t) => [
+    unique().on(t.carId, t.name, t.fuel, t.gearbox),
+    atLeast('variants_price_check', t.exShowroomPaise),
+  ],
 )
-variantSchema.index({ car: 1, name: 1, fuel: 1, gearbox: 1 }, { unique: true })
 /** What a dealer has in stock. */
-const inventorySchema = new Schema(
+export const inventory = pgTable(
+  'inventory',
   {
-    dealer: ref('Dealer'),
-    variant: ref('Variant'),
-    colours: [String],
-    available: { type: Number, default: 0, min: 0 },
-    leadDays: { type: Number, default: 0, min: 0 },
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    variantId: uuid()
+      .notNull()
+      .references(() => variants.id),
+    available: integer().notNull().default(0),
+    leadDays: integer().notNull().default(0),
+    ...times,
   },
-  opts,
+  (t) => [
+    primaryKey({ columns: [t.dealerId, t.variantId] }),
+    atLeast('inventory_available_check', t.available),
+    atLeast('inventory_lead_days_check', t.leadDays),
+  ],
 )
-inventorySchema.index({ dealer: 1, variant: 1 }, { unique: true })
 /** Buyers who want a car that has no group yet. */
-const interestSchema = new Schema(
-  { buyer: ref('User'), car: ref('Car'), city: { type: String, default: 'Dehradun' } },
-  opts,
-)
-interestSchema.index({ buyer: 1, car: 1, city: 1 }, { unique: true })
-/** The minimum discounts a dealer has agreed to for a car. */
-const agreementSchema = new Schema(
+export const interests = pgTable(
+  'interests',
   {
-    dealer: ref('Dealer'),
-    car: ref('Car'),
-    city: { type: String, default: 'Dehradun' },
-    minimums: [variantMinimum],
-    validUntil: { type: Date, required: true },
-    status: {
-      type: String,
-      enum: ['proposed', 'accepted', 'declined', 'ended'],
-      default: 'proposed',
-    },
-    respondedAt: Date,
+    buyerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    carId: uuid()
+      .notNull()
+      .references(() => cars.id),
+    city: text().notNull().default('Dehradun'),
+    ...times,
   },
-  opts,
+  (t) => [primaryKey({ columns: [t.buyerId, t.carId, t.city] }), index().on(t.carId)],
 )
-agreementSchema.index({ car: 1, city: 1, status: 1 })
+/** The minimum discounts a dealer has agreed to for a car. */
+export const agreements = pgTable(
+  'agreements',
+  {
+    id: id(),
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    carId: uuid()
+      .notNull()
+      .references(() => cars.id),
+    city: text().notNull().default('Dehradun'),
+    minimums: jsonb().$type<VariantMinimum[]>().notNull(),
+    validUntil: time().notNull(),
+    status: agreementStatus().notNull().default('proposed'),
+    respondedAt: time(),
+    ...times,
+  },
+  (t) => [index().on(t.carId, t.city, t.status), index().on(t.dealerId)],
+)
 
 // ---------- Groups and auctions ----------
-/** A buying group and its auction. */
-const groupSchema = new Schema(
+/**
+ * A buying group and its auction. Rules, minimums and the mix are JSON because they are
+ * fixed copies of what was agreed, and must not change when the originals do.
+ */
+export const groups = pgTable(
+  'groups',
   {
-    car: ref('Car'),
-    city: { type: String, default: 'Dehradun' },
-    creator: ref('User'),
-    agreement: ref('Agreement'),
-    state: { type: String, required: true, default: 'open' },
-    rules: { type: mixed, required: true },
-    minimums: [variantMinimum],
-    reservedCount: { type: Number, default: 0, min: 0 },
-    paidCount: { type: Number, default: 0, min: 0 },
-    waitlistCount: { type: Number, default: 0, min: 0 },
-    phaseEndsAt: Date,
-    remindedAt: Date,
-    version: { type: Number, default: 1 },
-    // Set while the group is joinable, so each car and city has only one joinable group.
-    activeKey: String,
-    mix: [new Schema({ variantId: String, count: Number }, { _id: false })],
-    baseCount: { type: Number, default: 0 },
-    tier: Number,
-    bidExtended: { type: Boolean, default: false },
-    repriced: { type: Boolean, default: false },
-    bidCount: Number,
-    winningQuote: ref('Quote', false),
-    failReason: String,
+    id: id(),
+    carId: uuid()
+      .notNull()
+      .references(() => cars.id),
+    city: text().notNull().default('Dehradun'),
+    creatorId: uuid()
+      .notNull()
+      .references(() => users.id),
+    agreementId: uuid()
+      .notNull()
+      .references(() => agreements.id),
+    state: groupState().notNull().default('open'),
+    rules: jsonb().$type<DealRules>().notNull(),
+    minimums: jsonb().$type<VariantMinimum[]>().notNull(),
+    reservedCount: integer().notNull().default(0),
+    paidCount: integer().notNull().default(0),
+    waitlistCount: integer().notNull().default(0),
+    phaseEndsAt: time(),
+    remindedAt: time(),
+    version: integer().notNull().default(1),
+    mix: jsonb().$type<MixEntry[]>().notNull().default([]),
+    baseCount: integer().notNull().default(0),
+    tier: integer(),
+    bidExtended: boolean().notNull().default(false),
+    repriced: boolean().notNull().default(false),
+    bidCount: integer(),
+    winningQuoteId: uuid().references((): AnyPgColumn => quotes.id),
+    failReason: text(),
+    ...times,
   },
-  opts,
+  (t) => [
+    // Only one group that people can still join for each car and city
+    uniqueIndex('groups_one_joinable')
+      .on(t.carId, t.city)
+      .where(sql`${t.state} in ('open', 'payment', 'extended')`),
+    index().on(t.state, t.phaseEndsAt),
+    atLeast('groups_reserved_check', t.reservedCount),
+    atLeast('groups_paid_check', t.paidCount),
+    atLeast('groups_waitlist_check', t.waitlistCount),
+  ],
 )
-groupSchema.index(
-  { activeKey: 1 },
-  { unique: true, partialFilterExpression: { activeKey: { $type: 'string' } } },
-)
-groupSchema.index({ state: 1, phaseEndsAt: 1 })
-groupSchema.index({ car: 1, state: 1 })
 
 /** A buyer's place in a group. */
-const memberSchema = new Schema(
+export const members = pgTable(
+  'members',
   {
-    group: ref('Group'),
-    buyer: ref('User'),
-    variant: ref('Variant'),
-    colour: { type: String, default: 'Any colour' },
-    state: {
-      type: String,
-      enum: [
-        'waitlisted',
-        'reserved',
-        'paid',
-        'confirmed',
-        'opted_out',
-        'left',
-        'released',
-        'refunded',
-      ],
-      required: true,
-    },
-    // True from payment until the token is refunded or split. One per buyer.
-    holdsToken: { type: Boolean, default: false },
-    confirmedAt: Date,
-    contactConsentAt: Date,
+    id: id(),
+    groupId: uuid()
+      .notNull()
+      .references(() => groups.id),
+    buyerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    variantId: uuid()
+      .notNull()
+      .references(() => variants.id),
+    colour: text().notNull().default('Any colour'),
+    state: memberState().notNull(),
+    // True from payment until the token is refunded or split
+    holdsToken: boolean().notNull().default(false),
+    confirmedAt: time(),
+    contactConsentAt: time(),
+    ...times,
   },
-  opts,
+  (t) => [
+    unique().on(t.groupId, t.buyerId),
+    uniqueIndex('members_one_token_per_buyer')
+      .on(t.buyerId)
+      .where(sql`${t.holdsToken}`),
+    index().on(t.buyerId, t.state),
+    index().on(t.groupId, t.state, t.createdAt),
+  ],
 )
-memberSchema.index({ group: 1, buyer: 1 }, { unique: true })
-memberSchema.index(
-  { buyer: 1 },
-  { unique: true, partialFilterExpression: { holdsToken: true }, name: 'one_token_per_buyer' },
-)
-memberSchema.index({ buyer: 1, state: 1 })
-memberSchema.index({ group: 1, state: 1, createdAt: 1 })
 
 /** The history of a group's stages. */
-const groupEventSchema = new Schema(
-  { group: ref('Group'), from: String, to: String, reason: String, actor: ref('User', false) },
-  opts,
+export const groupEvents = pgTable(
+  'group_events',
+  {
+    id: id(),
+    groupId: uuid()
+      .notNull()
+      .references(() => groups.id),
+    from: groupState(),
+    to: groupState().notNull(),
+    reason: text().notNull().default(''),
+    actorId: uuid().references(() => users.id),
+    ...times,
+  },
+  (t) => [index().on(t.groupId, t.createdAt)],
 )
-groupEventSchema.index({ group: 1, createdAt: 1 })
 /** Dealers invited to quote for a group. */
-const invitationSchema = new Schema(
-  { group: ref('Group'), dealer: ref('Dealer'), viewedAt: Date },
-  opts,
+export const invitations = pgTable(
+  'invitations',
+  {
+    groupId: uuid()
+      .notNull()
+      .references(() => groups.id),
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    viewedAt: time(),
+    ...times,
+  },
+  (t) => [primaryKey({ columns: [t.groupId, t.dealerId] }), index().on(t.dealerId, t.createdAt)],
 )
-invitationSchema.index({ group: 1, dealer: 1 }, { unique: true })
-invitationSchema.index({ dealer: 1 })
 /** A dealer's current quote. */
-const quoteSchema = new Schema(
+export const quotes = pgTable(
+  'quotes',
   {
-    group: ref('Group'),
-    dealer: ref('Dealer'),
-    lines: [quoteLine],
-    perks: { type: String, default: '' },
-    colourNote: { type: String, default: '' },
-    deliveryDays: { type: Number, required: true, min: 1 },
-    totalPaise: paise,
-    pricedAt: { type: Date, required: true },
-    status: { type: String, enum: ['submitted', 'won', 'lost'], default: 'submitted' },
+    id: id(),
+    groupId: uuid()
+      .notNull()
+      .references(() => groups.id),
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    lines: jsonb().$type<QuoteLine[]>().notNull(),
+    perks: text().notNull().default(''),
+    colourNote: text().notNull().default(''),
+    deliveryDays: integer().notNull(),
+    totalPaise: paise(),
+    pricedAt: time().notNull(),
+    status: quoteStatus().notNull().default('submitted'),
+    ...times,
   },
-  opts,
+  (t) => [
+    unique().on(t.groupId, t.dealerId),
+    index().on(t.dealerId, t.status),
+    atLeast('quotes_total_check', t.totalPaise),
+    atLeast('quotes_delivery_check', t.deliveryDays, 1),
+  ],
 )
-quoteSchema.index({ group: 1, dealer: 1 }, { unique: true })
-/** Every version of every quote. Never edited. */
-const quoteRevisionSchema = new Schema(
+/** Every version of every quote. The database refuses to edit or delete these. */
+export const quoteRevisions = pgTable(
+  'quote_revisions',
   {
-    quote: ref('Quote'),
-    group: ref('Group'),
-    dealer: ref('Dealer'),
-    round: String,
-    copy: { type: mixed, required: true },
+    id: id(),
+    quoteId: uuid()
+      .notNull()
+      .references(() => quotes.id),
+    round: groupState().notNull(),
+    copy: jsonb().notNull(),
+    createdAt: times.createdAt,
   },
-  opts,
+  (t) => [index().on(t.quoteId, t.createdAt)],
 )
-quoteRevisionSchema.index({ quote: 1, createdAt: 1 })
 
 // ---------- Money ----------
 /** A buyer's token payment. */
-const paymentSchema = new Schema(
+export const payments = pgTable(
+  'payments',
   {
-    member: ref('Member'),
-    group: ref('Group'),
-    buyer: ref('User'),
-    amountPaise: paise,
-    platformPaise: paise,
-    dealerPaise: paise,
-    state: {
-      type: String,
-      enum: ['created', 'failed', 'paid', 'refund_pending', 'refunded', 'split_pending', 'split'],
-      default: 'created',
-    },
-    splitReason: { type: String, enum: ['sale', 'forfeit'] },
-    provider: { type: String, required: true },
-    orderId: { type: String, required: true, unique: true },
-    providerPaymentId: String,
-    checkout: mixed,
-    paidAt: Date,
-    problem: String,
-    // One live payment per membership; cleared when it fails or is refunded.
-    activeKey: String,
+    id: id(),
+    memberId: uuid()
+      .notNull()
+      .references(() => members.id),
+    groupId: uuid()
+      .notNull()
+      .references(() => groups.id),
+    buyerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    amountPaise: paise(),
+    platformPaise: paise(),
+    dealerPaise: paise(),
+    state: paymentState().notNull().default('created'),
+    splitReason: splitReason(),
+    provider: text().notNull(),
+    orderId: text().notNull().unique(),
+    providerPaymentId: text().unique(),
+    checkout: jsonb().$type<Checkout>(),
+    paidAt: time(),
+    problem: text(),
+    ...times,
   },
-  opts,
+  (t) => [
+    // One unfinished payment per place in a group. A late payment is always recorded, then refunded.
+    uniqueIndex('payments_one_unfinished')
+      .on(t.memberId)
+      .where(sql`${t.state} = 'created'`),
+    index().on(t.memberId, t.createdAt),
+    index().on(t.state, t.createdAt),
+    index().on(t.buyerId),
+    atLeast('payments_amount_check', t.amountPaise),
+    atLeast('payments_platform_check', t.platformPaise),
+    atLeast('payments_dealer_check', t.dealerPaise),
+  ],
 )
-paymentSchema.index(
-  { activeKey: 1 },
-  { unique: true, partialFilterExpression: { activeKey: { $type: 'string' } } },
-)
-paymentSchema.index(
-  { providerPaymentId: 1 },
-  { unique: true, partialFilterExpression: { providerPaymentId: { $type: 'string' } } },
-)
-paymentSchema.index({ state: 1, createdAt: 1 })
-paymentSchema.index({ buyer: 1 })
 /** A refund and its progress at the gateway. */
-const refundSchema = new Schema(
+export const refunds = pgTable(
+  'refunds',
   {
-    payment: { ...ref('Payment'), unique: true },
-    refundId: { type: String, required: true, unique: true },
-    amountPaise: paise,
-    reason: String,
-    state: { type: String, enum: ['pending', 'done', 'problem'], default: 'pending' },
-    doneAt: Date,
+    id: id(),
+    paymentId: uuid()
+      .notNull()
+      .unique()
+      .references(() => payments.id),
+    refundId: text().notNull().unique(),
+    amountPaise: paise(),
+    reason: text().notNull(),
+    state: refundState().notNull().default('pending'),
+    doneAt: time(),
+    ...times,
   },
-  opts,
+  (t) => [atLeast('refunds_amount_check', t.amountPaise)],
 )
-/** Every movement of money. Never edited. */
-const ledgerSchema = new Schema(
+/** Every movement of money. The database refuses to edit or delete these. */
+export const ledger = pgTable(
+  'ledger',
   {
-    payment: ref('Payment'),
-    movement: { type: String, required: true },
-    account: { type: String, enum: ['held', 'buyer', 'groupdrive', 'dealer'], required: true },
-    amountPaise: { type: Number, required: true },
+    paymentId: uuid()
+      .notNull()
+      .references(() => payments.id),
+    movement: text().notNull(),
+    account: ledgerAccount().notNull(),
+    amountPaise: paise(),
+    createdAt: times.createdAt,
   },
-  opts,
+  (t) => [primaryKey({ columns: [t.paymentId, t.movement, t.account] })],
 )
-ledgerSchema.index({ payment: 1, movement: 1, account: 1 }, { unique: true })
 /** Messages from the gateway, each saved once. */
-const webhookSchema = new Schema(
+export const webhookEvents = pgTable(
+  'webhook_events',
   {
-    provider: String,
-    eventId: { type: String, required: true },
-    body: { type: mixed, required: true },
-    processedAt: Date,
+    provider: text().notNull(),
+    eventId: text().notNull(),
+    body: jsonb().$type<GatewayEvent>().notNull(),
+    processedAt: time(),
+    ...times,
   },
-  opts,
+  (t) => [primaryKey({ columns: [t.provider, t.eventId] })],
 )
-webhookSchema.index({ provider: 1, eventId: 1 }, { unique: true })
 
 // ---------- Orders and support ----------
-/** One buyer's car order, with a fixed copy of the agreed price. */
-const orderSchema = new Schema(
+/** The price a buyer agreed to, copied so it can never change. */
+export interface AgreedPrice {
+  exShowroomPaise: number
+  discountPaise: number
+  rtoPaise: number
+  insurancePaise: number
+  otherPaise: number
+  totalPaise: number
+  tier: number
+  perks: string
+  colourNote: string
+}
+/** One buyer's car order. */
+export const orders = pgTable(
+  'orders',
   {
-    member: { ...ref('Member'), unique: true },
-    group: ref('Group'),
-    buyer: ref('User'),
-    dealer: ref('Dealer'),
-    payment: ref('Payment'),
-    car: ref('Car'),
-    variant: ref('Variant'),
-    colour: String,
-    price: { type: mixed, required: true },
-    step: {
-      type: String,
-      enum: [
-        'awaiting_booking',
-        'receipt_review',
-        'booked',
-        'invoiced',
-        'registered',
-        'delivered',
-        'completed',
-        'cancelled',
-      ],
-      default: 'awaiting_booking',
-    },
-    bookBy: { type: Date, required: true },
-    bookingExtended: { type: Boolean, default: false },
-    receipt: ref('File', false),
-    receiptAt: Date,
-    expectedDelivery: Date,
-    lateAlertAt: Date,
-    cancelReason: String,
-    history: [new Schema({ step: String, note: String, at: Date }, { _id: false })],
+    id: id(),
+    memberId: uuid()
+      .notNull()
+      .unique()
+      .references(() => members.id),
+    groupId: uuid()
+      .notNull()
+      .references(() => groups.id),
+    buyerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    paymentId: uuid()
+      .notNull()
+      .references(() => payments.id),
+    carId: uuid()
+      .notNull()
+      .references(() => cars.id),
+    variantId: uuid()
+      .notNull()
+      .references(() => variants.id),
+    colour: text().notNull(),
+    price: jsonb().$type<AgreedPrice>().notNull(),
+    step: orderStep().notNull().default('awaiting_booking'),
+    bookBy: time().notNull(),
+    bookingExtended: boolean().notNull().default(false),
+    receiptId: uuid().references(() => files.id),
+    receiptAt: time(),
+    expectedDelivery: time(),
+    lateAlertAt: time(),
+    cancelReason: text(),
+    history: jsonb().$type<{ step: string; note: string; at: string }[]>().notNull(),
+    ...times,
   },
-  opts,
+  (t) => [
+    index().on(t.dealerId, t.step),
+    index().on(t.buyerId),
+    index().on(t.groupId, t.step),
+    index().on(t.step, t.bookBy),
+    index().on(t.receiptId),
+    index().on(t.paymentId),
+  ],
 )
-orderSchema.index({ dealer: 1, step: 1 })
-orderSchema.index({ buyer: 1 })
-orderSchema.index({ group: 1, step: 1 })
 /** Claims, disputes and payment problems for admins. */
-const caseSchema = new Schema(
+export const cases = pgTable(
+  'cases',
   {
-    kind: {
-      type: String,
-      enum: ['loan_rejected', 'dealer_default', 'receipt_review', 'dispute', 'payment_problem'],
-      required: true,
-    },
-    order: ref('Order', false),
-    payment: ref('Payment', false),
-    openedBy: ref('User', false),
-    message: { type: String, required: true },
-    evidence: ref('File', false),
-    state: { type: String, enum: ['open', 'resolved'], default: 'open' },
-    outcome: String,
-    resolution: String,
-    resolvedBy: ref('User', false),
-    // Stops the same automatic case being opened twice.
-    openKey: String,
+    id: id(),
+    kind: caseKind().notNull(),
+    orderId: uuid().references(() => orders.id),
+    paymentId: uuid().references(() => payments.id),
+    openedById: uuid().references(() => users.id),
+    message: text().notNull(),
+    evidenceId: uuid().references(() => files.id),
+    state: caseState().notNull().default('open'),
+    outcome: text(),
+    resolution: text(),
+    resolvedById: uuid().references(() => users.id),
+    // Stops the same case being opened twice. Cleared when it is resolved.
+    openKey: text().unique(),
+    ...times,
   },
-  opts,
-)
-caseSchema.index({ state: 1, createdAt: 1 })
-caseSchema.index({ order: 1 })
-caseSchema.index(
-  { openKey: 1 },
-  { unique: true, partialFilterExpression: { openKey: { $type: 'string' } } },
+  (t) => [index().on(t.state, t.createdAt), index().on(t.orderId), index().on(t.openedById)],
 )
 /** Buyer reviews of dealers. */
-const reviewSchema = new Schema(
+export const reviews = pgTable(
+  'reviews',
   {
-    order: { ...ref('Order'), unique: true },
-    buyer: ref('User'),
-    dealer: ref('Dealer'),
-    car: ref('Car'),
-    rating: { type: Number, min: 1, max: 5, required: true },
-    comment: { type: String, default: '' },
-    hidden: { type: Boolean, default: false },
+    id: id(),
+    orderId: uuid()
+      .notNull()
+      .unique()
+      .references(() => orders.id),
+    buyerId: uuid()
+      .notNull()
+      .references(() => users.id),
+    dealerId: uuid()
+      .notNull()
+      .references(() => dealers.id),
+    carId: uuid()
+      .notNull()
+      .references(() => cars.id),
+    rating: integer().notNull(),
+    comment: text().notNull().default(''),
+    hidden: boolean().notNull().default(false),
+    ...times,
   },
-  opts,
+  (t) => [
+    index().on(t.carId, t.hidden),
+    check('reviews_rating_check', sql`${t.rating} between 1 and 5`),
+  ],
 )
-reviewSchema.index({ car: 1, hidden: 1 })
 
 // ---------- Operations ----------
 /** In-app alerts. */
-const notificationSchema = new Schema(
+export const notifications = pgTable(
+  'notifications',
   {
-    user: ref('User'),
-    title: { type: String, required: true },
-    body: { type: String, default: '' },
-    link: String,
-    readAt: Date,
-    dedupeKey: { type: String, required: true, unique: true },
+    id: id(),
+    userId: uuid()
+      .notNull()
+      .references(() => users.id),
+    title: text().notNull(),
+    body: text().notNull().default(''),
+    link: text(),
+    readAt: time(),
+    dedupeKey: text().notNull().unique(),
+    ...times,
   },
-  opts,
+  (t) => [index().on(t.userId, t.createdAt)],
 )
-notificationSchema.index({ user: 1, createdAt: -1 })
-/** The admin activity log. */
-const auditSchema = new Schema(
+/** The admin activity log. The database refuses to edit or delete these. */
+export const audits = pgTable(
+  'audits',
   {
-    actor: ref('User', false),
-    action: { type: String, required: true },
-    target: String,
-    details: mixed,
-    ip: String,
+    id: id(),
+    actorId: uuid().references(() => users.id),
+    action: text().notNull(),
+    target: text(),
+    details: jsonb(),
+    createdAt: times.createdAt,
   },
-  opts,
+  (t) => [index().on(t.createdAt)],
 )
-auditSchema.index({ createdAt: -1 })
 /** Settings that admins can change. */
-const settingSchema = new Schema({ _id: String, value: { type: mixed, required: true } }, opts)
+export const settings = pgTable('settings', {
+  key: text().primaryKey(),
+  value: jsonb().notNull(),
+  ...times,
+})
 /** Background work waiting to run. */
-const jobSchema = new Schema(
+export const jobs = pgTable(
+  'jobs',
   {
-    type: { type: String, required: true },
-    key: { type: String, required: true, unique: true },
-    data: { type: mixed, default: {} },
-    state: { type: String, enum: ['waiting', 'done', 'failed'], default: 'waiting' },
-    runAt: { type: Date, default: Date.now },
-    lockedUntil: { type: Date, default: () => new Date(0) },
-    attempts: { type: Number, default: 0 },
-    lastError: String,
-    doneAt: Date,
+    id: id(),
+    type: text().notNull(),
+    key: text().notNull().unique(),
+    data: jsonb().$type<Record<string, string>>().notNull().default({}),
+    state: jobState().notNull().default('waiting'),
+    runAt: time().notNull().default(clock),
+    lockedUntil: time(),
+    attempts: integer().notNull().default(0),
+    lastError: text(),
+    doneAt: time(),
+    ...times,
   },
-  opts,
+  (t) => [
+    // Small, because finished jobs are left out
+    index('jobs_waiting')
+      .on(t.runAt)
+      .where(sql`${t.state} = 'waiting'`),
+    index().on(t.doneAt),
+  ],
 )
-jobSchema.index({ state: 1, runAt: 1 })
-jobSchema.index({ doneAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 30 })
 
 /** Answers to changes already made, so a repeated request is not run twice. Kept for a day. */
-const idempotencySchema = new Schema(
+export const idempotency = pgTable(
+  'idempotency',
   {
-    _id: String,
-    bodyHash: { type: String, required: true },
-    status: Number,
-    response: mixed,
-    lockedUntil: { type: Date, required: true },
+    key: text().primaryKey(),
+    bodyHash: text().notNull(),
+    status: integer(),
+    // Plain JSON keeps the answer exactly as it was first sent
+    response: json(),
+    lockedUntil: time().notNull(),
+    createdAt: times.createdAt,
   },
-  opts,
+  (t) => [index().on(t.createdAt)],
 )
-idempotencySchema.index({ createdAt: 1 }, { expireAfterSeconds: 60 * 60 * 24 })
 /** Response times for one route in one hour, added up across all servers. Kept for two weeks. */
-const metricSchema = new Schema(
+export const metrics = pgTable(
+  'metrics',
   {
-    hour: { type: Date, required: true },
-    route: { type: String, required: true },
-    counts: { type: mixed, default: {} },
-    errorCount: { type: Number, default: 0 },
+    hour: time().notNull(),
+    route: text().notNull(),
+    counts: integer().array().notNull(),
+    errorCount: integer().notNull().default(0),
   },
-  opts,
+  (t) => [primaryKey({ columns: [t.hour, t.route] })],
 )
-metricSchema.index({ hour: 1, route: 1 }, { unique: true })
-metricSchema.index({ hour: 1 }, { expireAfterSeconds: 60 * 60 * 24 * 14 })
 
-/** Creates a model with types taken from its schema. */
-const model = <S extends Schema>(name: string, schema: S) =>
-  mongoose.model<InferSchemaType<S>>(name, schema as never)
+// ---------- Links used when loading rows together ----------
+export const dealerRelations = relations(dealers, ({ one, many }) => ({
+  user: one(users, { fields: [dealers.userId], references: [users.id] }),
+  brands: many(dealerBrands),
+  documents: many(dealerDocuments),
+}))
+export const dealerBrandRelations = relations(dealerBrands, ({ one }) => ({
+  dealer: one(dealers, { fields: [dealerBrands.dealerId], references: [dealers.id] }),
+  brand: one(brands, { fields: [dealerBrands.brandId], references: [brands.id] }),
+}))
+export const dealerDocumentRelations = relations(dealerDocuments, ({ one }) => ({
+  dealer: one(dealers, { fields: [dealerDocuments.dealerId], references: [dealers.id] }),
+}))
+export const carRelations = relations(cars, ({ one, many }) => ({
+  brand: one(brands, { fields: [cars.brandId], references: [brands.id] }),
+  variants: many(variants),
+}))
+export const variantRelations = relations(variants, ({ one }) => ({
+  car: one(cars, { fields: [variants.carId], references: [cars.id] }),
+}))
+export const agreementRelations = relations(agreements, ({ one }) => ({
+  dealer: one(dealers, { fields: [agreements.dealerId], references: [dealers.id] }),
+  car: one(cars, { fields: [agreements.carId], references: [cars.id] }),
+}))
+export const groupRelations = relations(groups, ({ one }) => ({
+  car: one(cars, { fields: [groups.carId], references: [cars.id] }),
+}))
+export const memberRelations = relations(members, ({ one }) => ({
+  group: one(groups, { fields: [members.groupId], references: [groups.id] }),
+  buyer: one(users, { fields: [members.buyerId], references: [users.id] }),
+  variant: one(variants, { fields: [members.variantId], references: [variants.id] }),
+}))
+export const invitationRelations = relations(invitations, ({ one }) => ({
+  dealer: one(dealers, { fields: [invitations.dealerId], references: [dealers.id] }),
+}))
+export const quoteRelations = relations(quotes, ({ one }) => ({
+  dealer: one(dealers, { fields: [quotes.dealerId], references: [dealers.id] }),
+}))
+export const paymentRelations = relations(payments, ({ one }) => ({
+  buyer: one(users, { fields: [payments.buyerId], references: [users.id] }),
+  refund: one(refunds, { fields: [payments.id], references: [refunds.paymentId] }),
+}))
+export const orderRelations = relations(orders, ({ one }) => ({
+  buyer: one(users, { fields: [orders.buyerId], references: [users.id] }),
+  dealer: one(dealers, { fields: [orders.dealerId], references: [dealers.id] }),
+  payment: one(payments, { fields: [orders.paymentId], references: [payments.id] }),
+  car: one(cars, { fields: [orders.carId], references: [cars.id] }),
+  variant: one(variants, { fields: [orders.variantId], references: [variants.id] }),
+  review: one(reviews, { fields: [orders.id], references: [reviews.orderId] }),
+}))
+export const caseRelations = relations(cases, ({ one }) => ({
+  order: one(orders, { fields: [cases.orderId], references: [orders.id] }),
+  payment: one(payments, { fields: [cases.paymentId], references: [payments.id] }),
+}))
+export const reviewRelations = relations(reviews, ({ one }) => ({
+  buyer: one(users, { fields: [reviews.buyerId], references: [users.id] }),
+  dealer: one(dealers, { fields: [reviews.dealerId], references: [dealers.id] }),
+}))
+export const auditRelations = relations(audits, ({ one }) => ({
+  actor: one(users, { fields: [audits.actorId], references: [users.id] }),
+}))
 
-export const User = model('User', userSchema)
-export const Session = model('Session', sessionSchema)
-export const Otp = model('Otp', otpSchema)
-export const Rate = mongoose.model('Rate', rateSchema)
-export const Dealer = model('Dealer', dealerSchema)
-export const DealerDocument = model('DealerDocument', dealerDocumentSchema)
-export const File = model('File', fileSchema)
-export const Brand = model('Brand', brandSchema)
-export const Car = model('Car', carSchema)
-export const Variant = model('Variant', variantSchema)
-export const Inventory = model('Inventory', inventorySchema)
-export const Interest = model('Interest', interestSchema)
-export const Agreement = model('Agreement', agreementSchema)
-export const Group = model('Group', groupSchema)
-export const Member = model('Member', memberSchema)
-export const GroupEvent = model('GroupEvent', groupEventSchema)
-export const Invitation = model('Invitation', invitationSchema)
-export const Quote = model('Quote', quoteSchema)
-export const QuoteRevision = model('QuoteRevision', quoteRevisionSchema)
-export const Payment = model('Payment', paymentSchema)
-export const Refund = model('Refund', refundSchema)
-export const Ledger = model('Ledger', ledgerSchema)
-export const WebhookEvent = model('WebhookEvent', webhookSchema)
-export const Order = model('Order', orderSchema)
-export const Case = model('Case', caseSchema)
-export const Review = model('Review', reviewSchema)
-export const Notification = model('Notification', notificationSchema)
-export const Audit = model('Audit', auditSchema)
-export const Setting = mongoose.model('Setting', settingSchema)
-export const Job = model('Job', jobSchema)
-export const Idempotency = mongoose.model('Idempotency', idempotencySchema)
-export const Metric = model('Metric', metricSchema)
-
-/** Types for documents loaded from the database. */
-export type UserDoc = HydratedDocument<InferSchemaType<typeof userSchema>>
-export type DealerDoc = HydratedDocument<InferSchemaType<typeof dealerSchema>>
-export type GroupDoc = HydratedDocument<InferSchemaType<typeof groupSchema>>
-export type MemberDoc = HydratedDocument<InferSchemaType<typeof memberSchema>>
-export type PaymentDoc = HydratedDocument<InferSchemaType<typeof paymentSchema>>
-export type OrderDoc = HydratedDocument<InferSchemaType<typeof orderSchema>>
-export type CaseDoc = HydratedDocument<InferSchemaType<typeof caseSchema>>
+/** Rows as they are read from the database. */
+export type User = typeof users.$inferSelect
+export type Dealer = typeof dealers.$inferSelect
+export type Car = typeof cars.$inferSelect
+export type Brand = typeof brands.$inferSelect
+export type Variant = typeof variants.$inferSelect
+export type Group = typeof groups.$inferSelect
+export type Member = typeof members.$inferSelect
+export type Payment = typeof payments.$inferSelect
+export type Order = typeof orders.$inferSelect
+export type Case = typeof cases.$inferSelect
