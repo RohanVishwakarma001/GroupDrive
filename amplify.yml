@@ -1,0 +1,19 @@
+# Builds the website on AWS Amplify Hosting. The API runs elsewhere: see plan.md.
+version: 1
+applications:
+  - appRoot: client
+    frontend:
+      phases:
+        preBuild:
+          commands:
+            - nvm install 24
+            # Without the API address the website would build, but nothing on it would work
+            - test -n "$VITE_API_URL" || { echo "Set VITE_API_URL in Amplify's environment variables"; exit 1; }
+            - npm ci
+        build:
+          commands:
+            - npm run build
+      artifacts:
+        baseDirectory: dist
+        files:
+          - '**/*'
