@@ -49,13 +49,29 @@ Phases 1-10 can be built without any outside account. Phases 11-13 need yours.
 ## Deployment (no Docker)
 
 1. **API and database:** create a Render Blueprint from `render.yaml`. It sets up the API on Node 24, a private PostgreSQL 18 database and a private Redis cache, and asks for the secret settings. It starts with one server; raise `numInstances` to add more. Render's load balancer shares the traffic.
-2. **Website:** Vercel project with the root directory set to `client`. Build `npm run build`; output `dist`. Set `VITE_API_URL` and `VITE_SUPPORT_EMAIL`. `client/vercel.json` handles page addresses and security headers.
-3. **Domains:** use one parent domain, such as `www.example.in` and `api.example.in`, so login cookies work.
+2. **Website:** host it on AWS Amplify Hosting. See "Website on Amplify" below.
+3. **Domains:** use one parent domain: `www.example.in` for the website (in Amplify) and `api.example.in` for the API (in Render). Login does not work on the free `amplifyapp.com` and `onrender.com` addresses, because browsers don't send login cookies between unrelated sites. Then set `WEB_ORIGIN` to `https://www.example.in`, `API_ORIGIN` to `https://api.example.in` and `COOKIE_DOMAIN` to `.example.in` in Render.
 4. **Settings:** fill in the values that `server/.env.example` describes. `DATABASE_URL` and `REDIS_URL` are set for you. The API refuses to start in production with test services.
 5. **First account:** in the API's Shell on Render, run `npm run create-owner --prefix server -- you@example.com "Your Name"`, then open the setup link.
 6. **Automatic deployment:** in GitHub, add the secrets `RENDER_API_KEY` and `RENDER_SERVICE_ID`, and the variable `API_ORIGIN`. Each push to `main` then runs every check, deploys the API, and goes back to the previous version if the new one is unhealthy. Until `API_ORIGIN` is set, nothing is deployed.
 
 A rollback restores code, not data. New migrations run when the API starts, before the old version stops. So each one must also work with the previous version: add columns first, and remove old ones in a later release.
+
+### Website on Amplify
+
+Amplify hosts the website only. It can't run the API, which needs a server that is always on for live updates, deadlines and refunds.
+
+Use **Amplify Hosting**, not the newer AWS Amplify (Gen 3). The newer one can't add security headers to a website like this one.
+
+1. In the Amplify Hosting console, create an app from the GitHub repository and choose the `main` branch. Say that it is a monorepo, with `client` as the root directory. Amplify reads `amplify.yml` for the build and `customHttp.yml` for the security headers.
+2. Under **Environment variables**, check that `AMPLIFY_MONOREPO_APP_ROOT` is `client`. Add `VITE_API_URL` (`https://api.example.in`) and `VITE_SUPPORT_EMAIL`. Deploy again after any change to these.
+3. Under **Rewrites and redirects**, add this rule, so that links to pages such as `/cars` open directly. If Amplify has already added a rule for `/<*>`, remove it.
+   - Source: `</^[^.]+$|\.(?!(css|gif|ico|jpg|js|png|txt|svg|woff|woff2|ttf|map|json|webp)$)([^.]+$)/>`
+   - Target: `/index.html`
+   - Type: `200 (Rewrite)`
+4. Under **Custom domains**, add your domain, and redirect `example.in` to `www.example.in`.
+
+Amplify publishes the website on every push to `main`, without waiting for the GitHub checks. To prevent broken releases, protect `main` in GitHub so that changes need a pull request with passing checks.
 
 ## Backups
 
